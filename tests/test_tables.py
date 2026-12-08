@@ -63,3 +63,12 @@ def test_delivery_table_and_latest_change_only():
     latest = latest_change_only(df)
     assert len(latest) == 2
     assert latest["납품요구금액(원)"].sum() == 31001000  # R1은 01차 금액만
+
+
+def test_institutions_table_exact_match_first():
+    rows = [{"dminsttCd": "1", "dminsttNm": "(사)대한노인회 부산광역시연합회"},
+            {"dminsttCd": "2", "dminsttNm": "부산광역시 해운대구"},
+            {"dminsttCd": "3", "dminsttNm": "부산광역시"},
+            {"dminsttCd": "4", "dminsttNm": "가나 부산광역시"}]
+    df = institutions_table(rows, keyword="부산광역시")
+    assert list(df["수요기관코드"]) == ["3", "2", "1", "4"]

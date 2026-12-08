@@ -99,11 +99,17 @@ def to_table(rows: list[dict], columns: dict[str, str]) -> pd.DataFrame:
     return df
 
 
-def institutions_table(rows: list[dict]) -> pd.DataFrame:
+def institutions_table(rows: list[dict], keyword: str = "") -> pd.DataFrame:
+    """수요기관 표. keyword를 주면 이름이 정확히 같은 기관 → 그 이름으로 시작하는 기관 → 나머지 순."""
     df = to_table(rows, INSTITUTION_COLUMNS)
-    if not df.empty:
-        df = df.drop_duplicates(subset=["수요기관코드"]).sort_values("수요기관명").reset_index(drop=True)
-    return df
+    if df.empty:
+        return df
+    df = df.drop_duplicates(subset=["수요기관코드"])
+    key = keyword.replace(" ", "")
+    names = df["수요기관명"].astype(str).str.replace(" ", "")
+    rank = (names != key).astype(int) + (~names.str.startswith(key)).astype(int) if key else 0
+    return (df.assign(_rank=rank).sort_values(["_rank", "수요기관명"])
+            .drop(columns="_rank").reset_index(drop=True))
 
 
 def bids_table(rows: list[dict]) -> pd.DataFrame:

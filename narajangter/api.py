@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from urllib.parse import unquote
@@ -42,6 +43,18 @@ GATEWAY_ERRORS = {
     "SERVICE_ACCESS_DENIED_ERROR": "이 API에 대한 접근 권한이 없습니다. 활용신청을 확인하세요.",
     "NO_OPENAPI_SERVICE_ERROR": "요청한 API가 없거나 폐기되었습니다. 조달청이 API 주소를 바꿨을 수 있습니다.",
 }
+
+
+# 결과코드별 초보자용 설명 (공공데이터포털 명세의 오류코드)
+RESULT_CODE_HINTS = {
+    "03": "조회 결과가 없습니다.",
+    "06": "날짜 형식이 잘못되었습니다.",
+    "07": "조회 기간이 너무 깁니다.",
+    "08": "필수 입력값이 빠졌습니다.",
+}
+
+FIRST_REGISTRATION_YEAR = 1980  # 수요기관 등록일이 있는 가장 이른 해 (실제 API로 확인)
+PARALLEL_REQUESTS = 6  # 동시에 보낼 요청 수 (API 허용 30tps 이내)
 
 
 class ApiError(Exception):
@@ -78,11 +91,19 @@ def _parse(payload: dict | str) -> Page:
         msg = GATEWAY_ERRORS.get(err) or GATEWAY_ERRORS.get(auth) or f"API 오류: {auth or err}"
         raise ApiError(msg)
 
-    resp = payload.get("response", payload)
-    header = resp.get("header", {})
-    code = str(header.get("resultCode", "00"))
+    # 정상 응답은 {"response": {...}}, 오류는 {"nkoneps.com.response.ResponseError": {...}} 처럼
+    # 감싸는 이름이 달라질 수 있으므로 header를 가진 첫 객체를 찾는다.
+    resp = payload.get("response")
+    if not isinstance(resp, dict):
+        resp = next((v for v in payload.values() if isinstance(v, dict) and "header" in v), payload)
+    header = resp.get("header")
+    if not isinstance(header, dict):
+        raise ApiError(f"API 응답 형식을 알 수 없습니다: {str(payload)[:200]}")
+    code = str(header.get("resultCode", ""))
     if code not in ("00", "0"):
-        raise ApiError(f"API 오류({code}): {header.get('resultMsg', '')}")
+        msg = header.get("resultMsg", "")
+        hint = RESULT_CODE_HINTS.get(code, "")
+        raise ApiError(f"API 오류({code}): {msg}{' — ' + hint if hint else ''}")
 
     body = resp.get("body", {}) or {}
     items = body.get("items") or []
@@ -140,24 +161,22 @@ class NaraClient:
     def search_institutions(self, name: str = "", code: str = "") -> list[dict]:
         """수요기관명(일부) 또는 수요기관코드로 수요기관 정보를 찾는다.
 
-        이 API는 조회구분(inqryDiv)=1(등록일 기준)일 때 등록기간이 필수라서,
-        먼저 넓은 기간으로 한 번에 조회하고, 서버가 거부하면 연 단위로 나눠 조회한다.
+        이 API는 조회구분(inqryDiv)=1(등록일 기준)일 때 등록기간이 필수이고, 기간은 최대 1년이다
+        (13개월 이상이면 결과코드 07). 그래서 1980년~올해를 1년씩 나눠 동시에 조회한다.
         """
         if not name and not code:
             raise ApiError("수요기관명 또는 수요기관코드를 입력하세요.")
         base = {"inqryDiv": "1", "dminsttNm": name, "dminsttCd": code}
-        now = datetime.now()
-        try:
-            return self._get_all(USER_INFO_URL, {**base, "inqryBgnDt": "190001010000",
-                                                 "inqryEndDt": now.strftime("%Y%m%d2359")})
-        except ApiError as wide_error:
-            if "인증키" in str(wide_error) or "호출" in str(wide_error):
-                raise
-        rows: list[dict] = []
-        for year in range(now.year, 1999, -1):
-            rows.extend(self._get_all(USER_INFO_URL, {**base, "inqryBgnDt": f"{year}01010000",
-                                                      "inqryEndDt": f"{year}12312359"}))
-        return rows
+        years = range(datetime.now().year, FIRST_REGISTRATION_YEAR - 1, -1)
+
+        def one_year(year: int) -> list[dict]:
+            return self._get_all(USER_INFO_URL, {**base, "inqryBgnDt": f"{year}01010000",
+                                                 "inqryEndDt": f"{year}12312359"})
+
+        first = one_year(years[0])  # 먼저 1번: 인증키 오류 등이면 여기서 멈춰 호출을 아낀다
+        with ThreadPoolExecutor(max_workers=PARALLEL_REQUESTS) as pool:
+            rest = list(pool.map(one_year, years[1:]))  # 하나라도 오류면 여기서 ApiError
+        return first + [row for rows in rest for row in rows]
 
     # ---- 입찰공고(발주) -------------------------------------------------
     def search_bids(self, start: date, end: date, kinds: list[str], dminstt_name: str = "",

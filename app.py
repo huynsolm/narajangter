@@ -65,7 +65,7 @@ def get_service_key() -> str:
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_institutions(key: str, name: str, code: str) -> tuple[pd.DataFrame, bool]:
     client = NaraClient(key)
-    return institutions_table(client.search_institutions(name=name, code=code)), client.truncated
+    return institutions_table(client.search_institutions(name=name, code=code), keyword=name), client.truncated
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -110,7 +110,7 @@ def institution_tab(key: str) -> None:
         if not (name.strip() or code.strip()):
             st.warning("수요기관명 또는 코드를 입력하세요.")
         else:
-            with st.spinner("수요기관 정보를 가져오는 중…"):
+            with st.spinner("수요기관 정보를 가져오는 중… (1980년~올해 등록 기관을 1년씩 나눠 찾아서 10~20초 걸립니다)"):
                 try:
                     st.session_state["inst_df"], st.session_state["inst_cut"] = fetch_institutions(
                         key, name.strip(), code.strip())

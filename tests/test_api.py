@@ -110,7 +110,7 @@ def test_search_bids_splits_periods_and_tags_kind():
     assert {r["_업무구분"] for r in rows} == {"물품", "용역"}
 
 
-def test_search_institutions_falls_back_to_yearly_when_wide_range_rejected():
+def test_search_institutions_skips_rejected_wide_range_legacy():
     def handler(url, params):
         if params["inqryBgnDt"].startswith("1900"):
             return {"response": {"header": {"resultCode": "07", "resultMsg": "입력범위값 초과 에러"}}}
@@ -203,3 +203,30 @@ def test_not_truncated_when_all_fetched():
     client = NaraClient("k", session=FakeSession(lambda u, p: ok([{"a": 1}], total=1)))
     client._get_all("http://x", {})
     assert client.truncated is False
+
+
+# ---- 실제 API에서 확인한 오류 형태 (2026-12-08, 수요기관 API에 기간 13개월 이상 요청 시) ----------
+NKONEPS_RANGE_ERROR = {"nkoneps.com.response.ResponseError": {
+    "header": {"resultCode": "07", "resultMsg": "입력범위값 초과 에러"}}}
+
+
+def test_parse_nkoneps_wrapped_error_is_error_not_empty():
+    with pytest.raises(ApiError, match="07"):
+        _parse(NKONEPS_RANGE_ERROR)
+
+
+def test_search_institutions_uses_yearly_windows_from_1980():
+    def handler(url, params):
+        b, e = params["inqryBgnDt"], params["inqryEndDt"]
+        if b[:4] != e[:4]:  # 1년 넘는 기간은 실제 API처럼 오류
+            return NKONEPS_RANGE_ERROR
+        if b.startswith("1998"):
+            return ok([{"dminsttCd": "6260000", "dminsttNm": "부산광역시", "rgstDt": "1998-01-01"}])
+        return ok([])
+
+    s = FakeSession(handler)
+    rows = NaraClient("k", session=s).search_institutions(name="부산광역시")
+    assert rows == [{"dminsttCd": "6260000", "dminsttNm": "부산광역시", "rgstDt": "1998-01-01"}]
+    years = sorted(p["inqryBgnDt"][:4] for _, p in s.calls)
+    assert years[0] == "1980" and years[-1] == str(date.today().year)
+    assert all(p["inqryBgnDt"][:4] == p["inqryEndDt"][:4] for _, p in s.calls)
