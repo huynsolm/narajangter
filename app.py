@@ -13,13 +13,14 @@ import pandas as pd
 import streamlit as st
 
 from narajangter.api import (BID_OPERATIONS, MAX_BID_DAYS, MAX_DELIVERY_DAYS, MAX_PAGES, PAGE_SIZE, ApiError,
-                             NaraClient, split_periods)
+                             NaraClient, add_contacts, split_periods, unique_institution_count)
 from narajangter.tables import bids_table, delivery_table, institutions_table, latest_change_only, to_excel
 
 st.set_page_config(page_title="나라장터 수요기관 조회", page_icon="🏛️", layout="wide")
 
 MAX_PERIOD_DAYS = 180
 MAX_DELIVERY_PERIOD_DAYS = 365
+MAX_CONTACT_LOOKUPS = 300  # 연락처 조회는 수요기관 1곳당 1회 → 너무 많으면 건너뜀 (사용자정보 API 일 10,000회)
 TRUNCATED_MSG = (f"⚠️ 결과가 너무 많아 한 기간당 최대 {MAX_PAGES * PAGE_SIZE:,}건까지만 가져왔습니다. "
                  "일부가 빠졌을 수 있으니 기간을 줄이거나 수요기관을 지정해 다시 조회하세요.")
 
@@ -77,12 +78,26 @@ def fetch_bids(key: str, start: date, end: date, kinds: tuple[str, ...], name: s
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def fetch_deliveries(key: str, start: date, end: date, keyword: str, name: str,
-                     code: str) -> tuple[pd.DataFrame, bool]:
+def fetch_deliveries(key: str, start: date, end: date, keyword: str, name: str, code: str,
+                     with_contacts: bool) -> tuple[pd.DataFrame, bool, str]:
+    """반환값: (표, 일부만 가져왔는지, 연락처 관련 안내문)"""
     client = NaraClient(key)
     rows = client.search_delivery_requests(start, end, name_keyword=keyword, dminstt_name=name,
                                            dminstt_code=code)
-    return delivery_table(rows), client.truncated
+    note = ""
+    if with_contacts and rows:
+        n = unique_institution_count(rows)
+        if n > MAX_CONTACT_LOOKUPS:
+            note = (f"수요기관이 {n:,}곳이라 전화번호 조회를 건너뛰었습니다(최대 {MAX_CONTACT_LOOKUPS}곳). "
+                    "수요기관명을 넣거나 기간을 줄여 다시 조회하세요.")
+            rows = add_contacts(rows, {})
+        else:
+            try:
+                rows = add_contacts(rows, client.institution_contacts(rows))
+            except ApiError as e:
+                note = f"납품요구는 가져왔지만 수요기관 전화번호는 가져오지 못했습니다: {e}"
+                rows = add_contacts(rows, {})
+    return delivery_table(rows), client.truncated, note
 
 
 def contacts_table(bids: pd.DataFrame) -> pd.DataFrame:
@@ -224,6 +239,8 @@ def delivery_tab(key: str) -> None:
         code = c2.text_input("수요기관코드 (선택)", value=picked.get("수요기관코드", ""), key="dlvr_code")
         period = c3.date_input("납품요구접수 기간", value=(today - timedelta(days=30), today),
                                max_value=today, format="YYYY-MM-DD", key="dlvr_period")
+        with_contacts = st.checkbox("수요기관 전화·팩스·주소 함께 가져오기", value=True,
+                                    help="수요기관 1곳당 API를 1번 더 호출합니다. 담당자 이름은 API에서 제공하지 않습니다.")
         submitted = st.form_submit_button("🔍 조회", type="primary")
 
     if submitted:
@@ -240,8 +257,9 @@ def delivery_tab(key: str) -> None:
             calls = len(split_periods(start, end, MAX_DELIVERY_DAYS))
             with st.spinner(f"납품요구를 가져오는 중… (API를 최소 {calls}번 호출합니다)"):
                 try:
-                    st.session_state["dlvr_df"], st.session_state["dlvr_cut"] = fetch_deliveries(
-                        key, start, end, keyword.strip(), name.strip(), code.strip())
+                    (st.session_state["dlvr_df"], st.session_state["dlvr_cut"],
+                     st.session_state["dlvr_note"]) = fetch_deliveries(
+                        key, start, end, keyword.strip(), name.strip(), code.strip(), with_contacts)
                     st.session_state["dlvr_label"] = f"{keyword.strip()}_{start:%Y%m%d}-{end:%Y%m%d}"
                 except ApiError as e:
                     st.error(str(e))
@@ -251,6 +269,8 @@ def delivery_tab(key: str) -> None:
         return
     if st.session_state.get("dlvr_cut"):
         st.warning(TRUNCATED_MSG)
+    if st.session_state.get("dlvr_note"):
+        st.warning(st.session_state["dlvr_note"])
     if df.empty:
         st.info("조건에 맞는 납품요구가 없습니다. 단어를 줄이거나 기간을 늘려 보세요.")
         return

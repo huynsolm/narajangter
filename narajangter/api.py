@@ -208,6 +208,37 @@ class NaraClient:
         return dedupe_bids(rows)
 
 
+    # ---- 수요기관 연락처 (사업자등록번호로 1곳당 1번 조회) -------------------------------
+    def institution_contacts(self, rows: list[dict], fallback_limit: int = 5) -> dict[str, dict]:
+        """행들의 수요기관(dminsttCd + dminsttBizno)에 대한 수요기관 정보를 {수요기관코드: 정보}로 돌려준다.
+
+        수요기관 API의 조회구분 3(사업자등록번호)은 기간 없이 조회된다.
+        같은 사업자번호를 여러 기관이 쓸 수 있으므로, 수요기관코드가 정확히 같은 것만 연결한다.
+        사업자번호로 못 찾은 기관은 최대 fallback_limit곳까지 수요기관코드로 다시 찾는다.
+        """
+        pairs: dict[str, str] = {}
+        for r in rows:
+            code, bizno = r.get("dminsttCd"), r.get("dminsttBizno")
+            if code and bizno:
+                pairs.setdefault(code, bizno)
+
+        def one(item: tuple[str, str]) -> tuple[str, dict | None]:
+            code, bizno = item
+            page = self._get(USER_INFO_URL, {"inqryDiv": "3", "bizno": bizno, "pageNo": 1, "numOfRows": PAGE_SIZE})
+            return code, next((i for i in page.items if i.get("dminsttCd") == code), None)
+
+        with ThreadPoolExecutor(max_workers=PARALLEL_REQUESTS) as pool:
+            found = {code: info for code, info in pool.map(one, pairs.items()) if info}
+
+        # 상위 기관의 사업자번호를 쓰는 기관(예: 경찰서 → 경찰청 번호)은 코드로 다시 찾는다.
+        # 코드 검색은 1곳당 약 47회 호출이라 몇 곳만 한다.
+        missing = [code for code in pairs if code not in found][:fallback_limit]
+        for code in missing:
+            info = next((i for i in self.search_institutions(code=code) if i.get("dminsttCd") == code), None)
+            if info:
+                found[code] = info
+        return found
+
     # ---- 납품요구(나라장터쇼핑몰) -------------------------------------------------
     def search_delivery_requests(self, start: date, end: date, name_keyword: str = "",
                                  dminstt_name: str = "", dminstt_code: str = "") -> list[dict]:
@@ -229,6 +260,21 @@ class NaraClient:
             }))
         rows = filter_by_name(rows, "dlvrReqNm", name_keyword)
         return dedupe(rows, ("dlvrReqNo", "dlvrReqChgOrd"))
+
+
+def add_contacts(rows: list[dict], contacts: dict[str, dict]) -> list[dict]:
+    """각 행에 수요기관 전화·팩스·주소를 붙인다 (없으면 빈칸)."""
+    out = []
+    for r in rows:
+        info = contacts.get(r.get("dminsttCd"), {})
+        adrs = " ".join(x for x in (info.get("adrs"), info.get("dtlAdrs")) if x)
+        out.append({**r, "_dminsttTelNo": info.get("telNo", ""), "_dminsttFaxNo": info.get("faxNo", ""),
+                    "_dminsttAdrs": adrs})
+    return out
+
+
+def unique_institution_count(rows: list[dict]) -> int:
+    return len({r.get("dminsttCd") for r in rows if r.get("dminsttCd") and r.get("dminsttBizno")})
 
 
 def filter_by_name(rows: list[dict], field: str, keyword: str) -> list[dict]:

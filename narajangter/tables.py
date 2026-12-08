@@ -62,6 +62,9 @@ DELIVERY_COLUMNS = {
     "dlvrReqChgOrd": "변경차수",
     "dlvrReqNm": "납품요구건명",
     "dminsttNm": "수요기관",
+    "_dminsttTelNo": "수요기관 전화",
+    "_dminsttFaxNo": "수요기관 팩스",
+    "_dminsttAdrs": "수요기관 주소",
     "dminsttRgnNm": "수요기관지역",
     "dmndInsttDivNm": "수요기관구분",
     "corpNm": "업체명",
@@ -78,6 +81,7 @@ DELIVERY_COLUMNS = {
     "fnlDlvrReqYn": "최종납품요구",
     "cntrctNo": "계약번호",
     "dminsttCd": "수요기관코드",
+    "dminsttBizno": "수요기관사업자등록번호",
 }
 
 MONEY_COLUMNS = {"추정가격(원)", "배정예산(원)", "납품요구금액(원)"}

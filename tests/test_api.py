@@ -230,3 +230,56 @@ def test_search_institutions_uses_yearly_windows_from_1980():
     years = sorted(p["inqryBgnDt"][:4] for _, p in s.calls)
     assert years[0] == "1980" and years[-1] == str(date.today().year)
     assert all(p["inqryBgnDt"][:4] == p["inqryEndDt"][:4] for _, p in s.calls)
+
+
+# ---- 납품요구 → 수요기관 연락처 (dminsttBizno는 명세엔 없지만 실제 응답에 있음, 2026-12-08 확인) ----
+def test_institution_contacts_by_bizno_exact_code_match_only():
+    def handler(url, params):
+        assert url.endswith("UsrInfoService02/getDminsttInfo02")
+        assert params["inqryDiv"] == "3" and "inqryBgnDt" not in params
+        if params["bizno"] == "6058300337":
+            return ok([{"dminsttCd": "7180269", "dminsttNm": "성북초등학교", "telNo": "051-719-1104",
+                        "faxNo": "051-805-7536", "adrs": "부산광역시 남구"}])
+        # 같은 사업자번호를 쓰는 다른 기관만 나오면 연결하지 않는다 (추측 금지)
+        return ok([{"dminsttCd": "9999999", "dminsttNm": "다른 기관", "telNo": "02-000-0000"}])
+
+    s = FakeSession(handler)
+    rows = [{"dminsttCd": "7180269", "dminsttBizno": "6058300337"},
+            {"dminsttCd": "7180269", "dminsttBizno": "6058300337"},  # 같은 기관 → 1번만 호출
+            {"dminsttCd": "1111111", "dminsttBizno": "1234567890"},
+            {"dminsttCd": "2222222"}]  # 사업자번호 없음 → 호출 안 함
+    contacts = NaraClient("k", session=s).institution_contacts(rows, fallback_limit=0)
+    assert len(s.calls) == 2
+    assert contacts == {"7180269": {"dminsttCd": "7180269", "dminsttNm": "성북초등학교", "telNo": "051-719-1104",
+                                    "faxNo": "051-805-7536", "adrs": "부산광역시 남구"}}
+
+
+def test_add_contacts_fills_columns():
+    from narajangter.api import add_contacts
+    rows = [{"dminsttCd": "1"}, {"dminsttCd": "2"}]
+    out = add_contacts(rows, {"1": {"telNo": "051-1", "faxNo": "051-2", "adrs": "부산", "dtlAdrs": "1층"}})
+    assert out[0]["_dminsttTelNo"] == "051-1" and out[0]["_dminsttAdrs"] == "부산 1층"
+    assert out[1]["_dminsttTelNo"] == ""
+
+
+def test_institution_contacts_falls_back_to_code_search_for_parent_bizno():
+    # 실제 사례: 부산진경찰서(1811862)는 경찰청(1320000)의 사업자번호를 씀
+    def handler(url, params):
+        if params.get("inqryDiv") == "3":
+            return ok([{"dminsttCd": "1320000", "dminsttNm": "경찰청"}])
+        if params.get("dminsttCd") == "1811862" and params["inqryBgnDt"].startswith("2005"):
+            return ok([{"dminsttCd": "1811862", "dminsttNm": "부산진경찰서", "telNo": "051-000-0000"}])
+        return ok([])
+
+    s = FakeSession(handler)
+    contacts = NaraClient("k", session=s).institution_contacts(
+        [{"dminsttCd": "1811862", "dminsttBizno": "1108300902"}])
+    assert contacts["1811862"]["telNo"] == "051-000-0000"
+
+
+def test_institution_contacts_fallback_limit():
+    s = FakeSession(lambda url, params: ok([]))
+    rows = [{"dminsttCd": str(i), "dminsttBizno": str(i)} for i in range(3)]
+    assert NaraClient("k", session=s).institution_contacts(rows, fallback_limit=1) == {}
+    code_calls = {p["dminsttCd"] for _, p in s.calls if p.get("inqryDiv") == "1"}
+    assert len(code_calls) == 1
