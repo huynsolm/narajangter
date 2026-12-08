@@ -3,6 +3,8 @@
 사용하는 API (공공데이터포털에서 각각 '활용신청' 필요)
 - 조달청_나라장터 사용자정보서비스 : 수요기관 정보(주소, 전화번호 등)
 - 조달청_나라장터 입찰공고정보서비스 : 입찰공고(발주) 목록
+- 조달청_나라장터쇼핑몰 품목정보 서비스 : 납품요구
+- 조달청_나라장터 계약정보서비스 : 계약 담당부서·담당자 (기관이 직접 맺은 계약 기준)
 """
 
 from __future__ import annotations
@@ -20,6 +22,14 @@ USER_INFO_URL = "https://apis.data.go.kr/1230000/ao/UsrInfoService02/getDminsttI
 BID_BASE_URL = "https://apis.data.go.kr/1230000/ad/BidPublicInfoService02"
 # 나라장터쇼핑몰 품목정보 서비스 > 납품요구정보 현황 목록조회
 DELIVERY_URL = "https://apis.data.go.kr/1230000/at/ShoppingMallPrdctInfoService/getDlvrReqInfoList"
+CONTRACT_BASE_URL = "https://apis.data.go.kr/1230000/ao/CntrctInfoService"
+
+# 업무구분 → '나라장터검색조건에 의한 계약현황 조회' 오퍼레이션 (외자는 기관 자체계약이 드물어 제외)
+CONTRACT_OPERATIONS = {
+    "물품": "getCntrctInfoListThngPPSSrch",
+    "공사": "getCntrctInfoListCnstwkPPSSrch",
+    "용역": "getCntrctInfoListServcPPSSrch",
+}
 
 # 업무구분 → '나라장터검색조건에 의한 입찰공고 조회' 오퍼레이션
 BID_OPERATIONS = {
@@ -30,6 +40,7 @@ BID_OPERATIONS = {
 }
 
 MAX_BID_DAYS = 7  # 입찰공고 API는 한 번에 최대 7일까지만 조회 가능 (2026.11.10 변경)
+MAX_CONTRACT_DAYS = 7  # 계약정보 API도 최대 7일 (2026.11.10 변경, 실측: 8일이면 결과코드 07)
 MAX_DELIVERY_DAYS = 28  # 납품요구 API는 '최대 1개월' → 2월도 안전하도록 28일 단위
 PAGE_SIZE = 100
 MAX_PAGES = 50  # 한 번 요청에서 가져올 최대 페이지 (트래픽 보호용)
@@ -247,6 +258,53 @@ class NaraClient:
                 found[code] = info
         return found
 
+    # ---- 계약 담당자 (계약정보서비스) -------------------------------------------------
+    def institution_staff(self, code: str, weeks: int, today: date | None = None,
+                          stop_at_first: bool = False) -> list[dict]:
+        """수요기관코드가 '계약기관'인 계약(=그 기관이 직접 맺은 계약)에서 담당부서·담당자·전화를 모은다.
+
+        - 수요기관정보 API에는 담당부서·담당자 항목이 없다. 계약정보의 수요기관목록(dminsttList)에도
+          담당자 칸이 있지만 실제로는 비어 있다(실측). 그래서 기관 자체계약의 '계약기관 담당자'를 쓴다.
+        - 조달청이 대신 계약한 건(중앙조달)은 계약기관이 조달청이라 잡히지 않는다.
+        - 기간은 한 번에 7일 → 최근 주부터 거꾸로 weeks주. stop_at_first면 찾은 주에서 멈춘다(호출 절약).
+        반환: 계약 최신순 [{dept, name, tel, fax, date, cntrctNm, kind, url}]
+        """
+        if not code:
+            return []
+        end = today or date.today()
+        out: list[dict] = []
+        for i in range(weeks):
+            w_end = end - timedelta(days=MAX_CONTRACT_DAYS * i)
+            w_start = w_end - timedelta(days=MAX_CONTRACT_DAYS - 1)
+            for kind, op in CONTRACT_OPERATIONS.items():
+                for c in self._get_all(f"{CONTRACT_BASE_URL}/{op}", {
+                    "inqryDiv": "1",  # 1: 계약체결일자
+                    "inqryBgnDate": w_start.strftime("%Y%m%d"),
+                    "inqryEndDate": w_end.strftime("%Y%m%d"),
+                    "insttDivCd": "1",  # 1: 계약기관 기준
+                    "insttCd": code,
+                }, max_pages=5):
+                    if c.get("cntrctInsttCd") != code or not (c.get("cntrctInsttOfclNm") or c.get("cntrctInsttChrgDeptNm")):
+                        continue
+                    out.append({"dept": c.get("cntrctInsttChrgDeptNm", ""), "name": c.get("cntrctInsttOfclNm", ""),
+                                "tel": _phone(c.get("cntrctInsttOfclTelNo")), "fax": _phone(c.get("cntrctInsttOfclFaxNo")),
+                                "date": c.get("cntrctCnclsDate", ""),
+                                "cntrctNm": c.get("cntrctNm") or c.get("cnstwkNm", ""),  # 공사는 cnstwkNm (실측)
+                                "kind": kind, "url": c.get("cntrctDtlInfoUrl", "")})
+            if out and stop_at_first:
+                break
+        return sorted(out, key=lambda r: r["date"], reverse=True)
+
+    def latest_staff(self, codes: list[str], weeks: int, today: date | None = None) -> dict[str, dict]:
+        """수요기관코드마다 가장 최근 자체계약의 담당자 1명 (못 찾으면 빈 dict)."""
+        def one(code: str) -> tuple[str, dict]:
+            found = self.institution_staff(code, weeks, today=today, stop_at_first=True)
+            # 전화번호가 가려진 건이 있어(실측) 전화번호가 있는 가장 최근 건을 우선한다
+            return code, next((f for f in found if f["tel"]), found[0] if found else {})
+
+        with ThreadPoolExecutor(max_workers=PARALLEL_REQUESTS) as pool:
+            return dict(pool.map(one, codes))
+
     # ---- 납품요구(나라장터쇼핑몰) -------------------------------------------------
     def fetch_delivery_requests(self, start: date, end: date, dminstt_name: str = "", dminstt_code: str = "",
                                 complete_limit: int = MAX_COMPLETE_LOOKUPS) -> list[dict]:
@@ -318,6 +376,33 @@ def add_contacts(rows: list[dict], contacts: dict[str, dict]) -> list[dict]:
         out.append({**r, "_dminsttTelNo": info.get("telNo", ""), "_dminsttFaxNo": info.get("faxNo", ""),
                     "_dminsttAdrs": adrs})
     return out
+
+
+def _phone(value) -> str:
+    """전화·팩스 번호. API가 '*'로 가려서 주는 건(실측)은 빈칸으로."""
+    value = str(value or "").strip()
+    return "" if "*" in value else value
+
+
+def add_staff(rows: list[dict], staff: dict[str, dict]) -> list[dict]:
+    """각 행에 수요기관의 최근 계약 담당부서·담당자·전화를 붙인다 (없으면 빈칸)."""
+    out = []
+    for r in rows:
+        s = staff.get(r.get("dminsttCd")) or {}
+        out.append({**r, "_staffDept": s.get("dept", ""), "_staffNm": s.get("name", ""),
+                    "_staffTel": s.get("tel", ""), "_staffDate": s.get("date", "")})
+    return out
+
+
+def staff_summary(rows: list[dict]) -> list[dict]:
+    """같은 담당부서·담당자·전화를 묶어 계약 건수와 최근 계약을 센다 (최근 계약순)."""
+    groups: dict[tuple, dict] = {}
+    for r in rows:  # rows는 최신순
+        k = (r["dept"], r["name"], r["tel"])
+        if k not in groups:
+            groups[k] = {**r, "count": 0}
+        groups[k]["count"] += 1
+    return list(groups.values())
 
 
 def unique_institution_count(rows: list[dict]) -> int:

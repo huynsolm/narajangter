@@ -81,3 +81,16 @@ def test_latest_change_only_uses_completed_history_amount():
             {"dlvrReqNo": "B", "dlvrReqChgOrd": "01", "dlvrReqRcptDate": "2026-11-03", "dlvrReqAmt": "0"}]
     latest = latest_change_only(delivery_table(rows))
     assert latest["납품요구금액(원)"].sum() == 32480000  # A는 01차 총액, B는 취소(0원)
+
+
+def test_staff_table_and_delivery_staff_columns():
+    from narajangter.tables import delivery_table, staff_table
+    df = staff_table([{"dept": "A", "name": "가", "tel": "1", "count": 2, "date": "2026-12-01", "url": "https://x"},
+                      {"dept": "B", "name": "나", "tel": "2", "count": 5, "date": "2026-12-05", "url": ""}])
+    assert list(df["담당자"]) == ["나", "가"] and df["계약 건수"].iloc[0] == 5
+    data = to_excel({"담당자": df})
+    ws = load_workbook(io.BytesIO(data))["담당자"]
+    col = [c.value for c in ws[1]].index("계약 상세") + 1
+    assert ws.cell(row=3, column=col).hyperlink.target == "https://x"
+    d = delivery_table([{"dlvrReqNo": "R1", "_staffDept": "행정실", "_staffNm": "가", "_staffTel": "051"}])
+    assert d.iloc[0]["담당부서(최근 계약)"] == "행정실" and d.iloc[0]["담당자(최근 계약)"] == "가"

@@ -348,3 +348,53 @@ def test_select_by_name_keeps_whole_history_when_any_change_matches():
             _dl("B", "00", "d", "1", "Y", name="복사용지")]
     out = select_by_name(rows, "책상")
     assert [(r["dlvrReqNo"], r["dlvrReqChgOrd"]) for r in out] == [("A", "00"), ("A", "01")]
+
+
+# ---- 계약정보서비스: 수요기관 담당부서·담당자 ----
+def contract(code, name, tel="051-1", date_="2026-12-01", dept="회계과", **kw):
+    return {"cntrctInsttCd": code, "cntrctInsttChrgDeptNm": dept, "cntrctInsttOfclNm": name,
+            "cntrctInsttOfclTelNo": tel, "cntrctCnclsDate": date_, "cntrctNm": "계약", **kw}
+
+
+def test_institution_staff_uses_own_contracts_only_and_7_day_windows():
+    def handler(url, params):
+        if "Thng" in url and params["inqryEndDate"] == "20261207":
+            return ok([contract("6260000", "가", tel="***-****"),     # 가려진 전화 → 빈칸
+                       contract("9999999", "남"),                        # 다른 계약기관 → 제외
+                       contract("6260000", "", dept="")])                # 담당 정보 없음 → 제외
+        if "Cnstwk" in url and params["inqryEndDate"] == "20261207":
+            return ok([contract("6260000", "나", date_="2026-12-05", cntrctNm="", cnstwkNm="도로공사")])
+        return ok([])
+
+    s = FakeSession(handler)
+    rows = NaraClient("k", session=s).institution_staff("6260000", weeks=2, today=date(2026, 12, 7))
+    assert [(r["name"], r["tel"], r["cntrctNm"]) for r in rows] == [("나", "051-1", "도로공사"), ("가", "", "계약")]
+    assert {(p["inqryBgnDate"], p["inqryEndDate"]) for _, p in s.calls} == {("20261201", "20261207"),
+                                                                           ("20261124", "20261130")}
+    assert all(p["insttDivCd"] == "1" and p["insttCd"] == "6260000" for _, p in s.calls)
+    assert len(s.calls) == 2 * 3  # 2주 × 물품·공사·용역
+
+
+def test_latest_staff_stops_at_first_week_and_prefers_phone():
+    def handler(url, params):
+        if "Thng" in url and params["inqryEndDate"] == "20261207":
+            return ok([contract("1", "전화없음", tel="", date_="2026-12-06"), contract("1", "전화있음", date_="2026-12-02")])
+        return ok([])
+
+    s = FakeSession(handler)
+    staff = NaraClient("k", session=s).latest_staff(["1", "2"], weeks=3, today=date(2026, 12, 7))
+    assert staff["1"]["name"] == "전화있음" and staff["2"] == {}
+    calls_for_1 = [p for _, p in s.calls if p["insttCd"] == "1"]
+    assert len(calls_for_1) == 3  # 첫 주에 찾아서 멈춤
+    assert len([p for _, p in s.calls if p["insttCd"] == "2"]) == 3 * 3  # 못 찾으면 3주 모두
+
+
+def test_staff_summary_and_add_staff():
+    from narajangter.api import add_staff, staff_summary
+    rows = [{"dept": "A", "name": "가", "tel": "1", "date": "2026-12-05"},
+            {"dept": "A", "name": "가", "tel": "1", "date": "2026-12-01"},
+            {"dept": "B", "name": "나", "tel": "2", "date": "2026-11-30"}]
+    summary = staff_summary(rows)
+    assert [(x["name"], x["count"], x["date"]) for x in summary] == [("가", 2, "2026-12-05"), ("나", 1, "2026-11-30")]
+    out = add_staff([{"dminsttCd": "1"}, {"dminsttCd": "2"}], {"1": rows[0], "2": {}})
+    assert out[0]["_staffNm"] == "가" and out[0]["_staffDept"] == "A" and out[1]["_staffNm"] == ""

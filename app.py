@@ -12,15 +12,22 @@ from datetime import date, timedelta
 import pandas as pd
 import streamlit as st
 
-from narajangter.api import (BID_OPERATIONS, MAX_BID_DAYS, MAX_DELIVERY_DAYS, MAX_PAGES, PAGE_SIZE, ApiError,
-                             NaraClient, add_contacts, select_by_name, split_periods, unique_institution_count)
-from narajangter.tables import bids_table, delivery_table, institutions_table, latest_change_only, to_excel
+from narajangter.api import (BID_OPERATIONS, CONTRACT_OPERATIONS, MAX_BID_DAYS, MAX_DELIVERY_DAYS, MAX_PAGES,
+                             PAGE_SIZE, ApiError, NaraClient, add_contacts, add_staff, select_by_name, split_periods,
+                             staff_summary, unique_institution_count)
+from narajangter.tables import (bids_table, delivery_table, institutions_table, latest_change_only, staff_table,
+                                to_excel)
 
 st.set_page_config(page_title="나라장터 수요기관 조회", page_icon="🏛️", layout="wide")
 
 MAX_PERIOD_DAYS = 180
 MAX_DELIVERY_PERIOD_DAYS = 365
 MAX_CONTACT_LOOKUPS = 300  # 연락처 조회는 수요기관 1곳당 1회 → 너무 많으면 건너뜀 (사용자정보 API 일 10,000회)
+STAFF_WEEKS = 8  # 수요기관 탭: 최근 8주 계약에서 담당자 찾기 (1곳당 최대 8주 × 3업무 = 24회)
+STAFF_WEEKS_BULK = 4  # 납품요구 탭: 최근 4주, 찾으면 바로 멈춤 (1곳당 최대 12회)
+MAX_STAFF_LOOKUPS = 30  # 납품요구 탭에서 담당자를 새로 찾을 최대 기관 수 (계약정보 API 하루 한도 보호)
+STAFF_HELP = ("수요기관정보 API에는 담당자가 없어, 이 기관이 직접 맺은 최근 계약(계약정보 API)의 "
+              "계약 담당부서·담당자를 보여줍니다. 조달청이 대신 계약한 건은 포함되지 않습니다.")
 TRUNCATED_MSG = (f"⚠️ 결과가 너무 많아 한 기간당 최대 {MAX_PAGES * PAGE_SIZE:,}건까지만 가져왔습니다. "
                  "일부가 빠졌을 수 있으니 기간을 줄이거나 수요기관을 지정해 다시 조회하세요.")
 
@@ -113,6 +120,38 @@ def lookup_contacts(key: str, rows: list[dict]) -> tuple[dict[str, dict], str]:
     return {r["dminsttCd"]: store[r["dminsttCd"]] for r in rows if r.get("dminsttCd") in store}, note
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_staff(key: str, code: str) -> pd.DataFrame:
+    """수요기관 1곳의 최근 STAFF_WEEKS주 자체계약 담당자 목록."""
+    return staff_table(staff_summary(NaraClient(key).institution_staff(code, STAFF_WEEKS)))
+
+
+@st.cache_resource(ttl=3600)
+def staff_store() -> dict[str, dict]:
+    """수요기관코드 → 최근 계약 담당자(못 찾았으면 빈 dict). 공개 정보라 사용자 간에 같이 써도 된다."""
+    return {}
+
+
+def lookup_staff(key: str, rows: list[dict]) -> tuple[dict[str, dict], str]:
+    """처음 보는 수요기관만 계약정보 API로 찾아 저장해 둔다. 반환값: (담당자, 안내문)"""
+    store = staff_store()
+    todo = sorted({r["dminsttCd"] for r in rows if r.get("dminsttCd")} - store.keys())
+    note = ""
+    if len(todo) > MAX_STAFF_LOOKUPS:
+        # 납품요구가 많은 기관부터 찾는다
+        counts = {c: sum(r.get("dminsttCd") == c for r in rows) for c in todo}
+        todo = sorted(todo, key=lambda c: -counts[c])
+        note = (f"새로 찾을 수요기관이 {len(todo):,}곳이라 납품요구가 많은 {MAX_STAFF_LOOKUPS}곳만 담당자를 찾았습니다. "
+                "나머지는 같은 조건으로 한 번 더 조회하면 이어서 찾습니다.")
+        todo = todo[:MAX_STAFF_LOOKUPS]
+    if todo:
+        try:
+            store.update(NaraClient(key).latest_staff(todo, STAFF_WEEKS_BULK))
+        except ApiError as e:
+            note = f"수요기관 담당자는 가져오지 못했습니다(계약정보 API 활용신청 확인): {e}"
+    return {r["dminsttCd"]: store[r["dminsttCd"]] for r in rows if r.get("dminsttCd") in store}, note
+
+
 def contacts_table(bids: pd.DataFrame) -> pd.DataFrame:
     """발주 목록에서 기관별 담당자 연락처만 모은 표."""
     cols = ["수요기관", "공고기관", "담당자", "담당자 전화", "담당자 이메일", "수요기관 담당자 이메일"]
@@ -160,13 +199,41 @@ def institution_tab(key: str) -> None:
         column_config={"홈페이지": st.column_config.LinkColumn("홈페이지")},
     )
     rows = event.selection.rows if event and event.selection else []
+    sheets = {"수요기관정보": df}
     if rows:
         picked = df.iloc[rows[0]]
         st.session_state["picked_inst"] = picked.to_dict()
         st.success(f"선택됨: **{picked['수요기관명']}** ({picked['수요기관코드']}) → '📋 발주 조회' 탭으로 이동하세요.")
+        staff = institution_staff_section(key, picked)
+        if staff is not None and not staff.empty:
+            sheets["담당자(최근계약)"] = staff.assign(수요기관명=picked["수요기관명"])
 
-    st.download_button("📥 엑셀 다운로드", to_excel({"수요기관정보": df}),
-                       file_name="수요기관정보.xlsx", type="primary")
+    st.download_button("📥 엑셀 다운로드", to_excel(sheets), file_name="수요기관정보.xlsx", type="primary")
+
+
+def institution_staff_section(key: str, picked: pd.Series) -> pd.DataFrame | None:
+    """선택한 기관의 담당부서·담당자 (버튼을 눌렀을 때만 API 호출)."""
+    code = str(picked["수요기관코드"])
+    st.markdown("#### 👤 담당부서 · 담당자")
+    st.caption(STAFF_HELP + f" 최근 {STAFF_WEEKS}주 계약 기준.")
+    staff_by_code: dict = st.session_state.setdefault("staff_by_code", {})
+    calls = STAFF_WEEKS * len(CONTRACT_OPERATIONS)
+    if code not in staff_by_code and st.button(f"담당자 찾기 (계약정보 API 약 {calls}회 호출)", key=f"staff_{code}"):
+        with st.spinner("최근 계약에서 담당자를 찾는 중… (20~40초)"):
+            try:
+                staff_by_code[code] = fetch_staff(key, code)
+            except ApiError as e:
+                st.error(f"담당자를 가져오지 못했습니다(계약정보 API 활용신청 확인): {e}")
+    staff = staff_by_code.get(code)
+    if staff is None:
+        return None
+    if staff.empty:
+        st.info(f"최근 {STAFF_WEEKS}주 동안 이 기관이 직접 맺은 계약이 없어 담당자를 찾지 못했습니다. "
+                "상위 기관이나 조달청이 대신 계약했을 수 있습니다.")
+        return staff
+    st.dataframe(staff, use_container_width=True, hide_index=True, column_config={
+        "계약 상세": st.column_config.LinkColumn("계약 상세", display_text="열기")})
+    return staff
 
 
 def bids_tab(key: str) -> None:
@@ -253,7 +320,10 @@ def delivery_tab(key: str) -> None:
         period = c3.date_input("납품요구접수 기간", value=(today - timedelta(days=30), today),
                                max_value=today, format="YYYY-MM-DD", key="dlvr_period")
         with_contacts = st.checkbox("수요기관 전화·팩스·주소 함께 가져오기", value=True,
-                                    help="수요기관 1곳당 API를 1번 더 호출합니다. 담당자 이름은 API에서 제공하지 않습니다.")
+                                    help="수요기관 1곳당 사용자정보 API를 1번 더 호출합니다.")
+        with_staff = st.checkbox("수요기관 담당부서·담당자 함께 찾기 (최근 계약 기준)", value=True,
+                                 help=STAFF_HELP + f" 수요기관 1곳당 계약정보 API를 최대 {STAFF_WEEKS_BULK * len(CONTRACT_OPERATIONS)}번 "
+                                 f"호출합니다(최근 {STAFF_WEEKS_BULK}주).")
         submitted = st.form_submit_button("🔍 조회", type="primary")
 
     if submitted:
@@ -273,6 +343,9 @@ def delivery_tab(key: str) -> None:
                     rows, cut, unverified = fetch_delivery_rows(key, start, end, name.strip(), code.strip())
                     rows = select_by_name(rows, keyword.strip())
                     contacts, note = lookup_contacts(key, rows) if with_contacts else ({}, "")
+                    if with_staff:
+                        staff, staff_note = lookup_staff(key, rows)
+                        rows, note = add_staff(rows, staff), f"{note} {staff_note}"
                     if unverified:
                         note = (f"{unverified:,}건은 기간 이후의 변경 내역을 확인하지 못해 금액이 최신이 아닐 수 있습니다. "
                                 "기간을 줄여 다시 조회하세요. ") + note

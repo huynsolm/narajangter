@@ -65,6 +65,10 @@ DELIVERY_COLUMNS = {
     "_dminsttTelNo": "수요기관 전화",
     "_dminsttFaxNo": "수요기관 팩스",
     "_dminsttAdrs": "수요기관 주소",
+    "_staffDept": "담당부서(최근 계약)",
+    "_staffNm": "담당자(최근 계약)",
+    "_staffTel": "담당자 전화(최근 계약)",
+    "_staffDate": "담당자 확인 계약일",
     "dminsttRgnNm": "수요기관지역",
     "dmndInsttDivNm": "수요기관구분",
     "corpNm": "업체명",
@@ -84,9 +88,22 @@ DELIVERY_COLUMNS = {
     "dminsttBizno": "수요기관사업자등록번호",
 }
 
+# 수요기관 담당자 (계약정보서비스: 기관이 직접 맺은 계약의 계약 담당자)
+STAFF_COLUMNS = {
+    "dept": "담당부서",
+    "name": "담당자",
+    "tel": "담당자 전화",
+    "fax": "담당자 팩스",
+    "count": "계약 건수",
+    "date": "최근 계약일",
+    "kind": "최근 계약 업무",
+    "cntrctNm": "최근 계약명",
+    "url": "계약 상세",
+}
+
 MONEY_COLUMNS = {"추정가격(원)", "배정예산(원)", "납품요구금액(원)"}
-NUMBER_COLUMNS = {"납품요구수량"}
-URL_COLUMNS = {"상세보기", "홈페이지"}
+NUMBER_COLUMNS = {"납품요구수량", "계약 건수"}
+URL_COLUMNS = {"상세보기", "홈페이지", "계약 상세"}
 
 
 def to_table(rows: list[dict], columns: dict[str, str]) -> pd.DataFrame:
@@ -173,3 +190,11 @@ def _style_sheet(ws, df: pd.DataFrame) -> None:
                 if isinstance(cell.value, str) and cell.value.startswith("http"):
                     cell.hyperlink = cell.value
                     cell.style = "Hyperlink"
+
+
+def staff_table(summary: list[dict]) -> pd.DataFrame:
+    """담당자 요약(staff_summary 결과) → 표. 최근 계약일 → 계약 건수 순."""
+    df = to_table(summary, STAFF_COLUMNS)
+    if df.empty:
+        return df
+    return df.sort_values(["최근 계약일", "계약 건수"], ascending=False).reset_index(drop=True)
