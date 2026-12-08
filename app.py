@@ -406,7 +406,8 @@ def procurement_tab(key: str) -> None:
         bizno = c1.text_input("업체사업자등록번호", placeholder="예) 123-45-67890")
         item_no = c2.text_input("세부품명번호", placeholder="예) 5610170301 (10자리, 품명번호 8자리도 가능)")
         c3, c4 = st.columns([2, 3])
-        period = c3.date_input("계약·납품요구 기간", value=(today - timedelta(days=30), today),
+        yesterday = today - timedelta(days=1)  # 자료는 등록일 하루 뒤부터 → 기본은 어제까지 최근 30일(양 끝 포함)
+        period = c3.date_input("계약·납품요구 기간", value=(yesterday - timedelta(days=29), yesterday),
                                max_value=today, format="YYYY-MM-DD", key="proc_period")
         name = c4.text_input("수요기관명 (선택)", key="proc_name")
         mode_label = st.radio("둘 다 입력했을 때", ["이 업체의 이 품목만 (AND)", "업체 또는 품목에 해당하는 전체 실적 (OR)"],
@@ -469,7 +470,9 @@ def procurement_tab(key: str) -> None:
     shown = latest if only_latest else procurement_table(rows)
     st.dataframe(shown, use_container_width=True, hide_index=True, column_config={
         c: st.column_config.NumberColumn(format="localized") for c in ("단가(원)", "금액(원)", "증감금액(원)", "수량")})
-    cond = pd.DataFrame([st.session_state.get("proc_cond", {})])
+    cond = pd.DataFrame([{**st.session_state.get("proc_cond", {}),
+                          "표시 기준": ("조회 기간 안 최신 차수만 (금액 합계 기준과 같음)" if only_latest
+                                    else "전체 변경 이력 (이전 차수 포함, 행을 더하면 중복 집계됨)")}])
     st.download_button("📥 엑셀 다운로드", to_excel({"조달실적": shown, "조회조건": cond}),
                        file_name="업체품목_조달실적.xlsx", type="primary")
 
