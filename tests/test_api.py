@@ -283,3 +283,27 @@ def test_institution_contacts_fallback_limit():
     assert NaraClient("k", session=s).institution_contacts(rows, fallback_limit=1) == {}
     code_calls = {p["dminsttCd"] for _, p in s.calls if p.get("inqryDiv") == "1"}
     assert len(code_calls) == 1
+
+
+# ---- 보안: 네트워크 오류 메시지에 인증키가 섞여 화면에 노출되면 안 된다 -----------------
+def test_network_error_message_does_not_leak_service_key(monkeypatch):
+    import requests as _requests
+    monkeypatch.setattr("narajangter.api.time.sleep", lambda s: None)
+
+    class BrokenSession:
+        def get(self, url, params=None, timeout=None):
+            raise _requests.ConnectionError(
+                f"HTTPSConnectionPool(host='apis.data.go.kr'): Max retries exceeded with url: "
+                f"/x?serviceKey={params['serviceKey']}&type=json")
+
+    with pytest.raises(ApiError) as exc:
+        NaraClient("SECRET+KEY==", session=BrokenSession())._get("https://apis.data.go.kr/x", {})
+    msg = str(exc.value)
+    assert "SECRET" not in msg and "serviceKey=" not in msg
+    assert "연결하지 못했습니다" in msg
+
+
+def test_parse_unknown_payload_does_not_echo_key_like_text():
+    with pytest.raises(ApiError) as exc:
+        _parse("<html>serviceKey=SECRET123</html>")
+    assert "SECRET123" not in str(exc.value)

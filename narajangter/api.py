@@ -75,6 +75,11 @@ def normalize_key(key: str) -> str:
     return key
 
 
+def redact(text: str) -> str:
+    """화면에 보여줄 문자열에서 인증키(serviceKey=...)를 가린다."""
+    return re.sub(r"(?i)(servicekey=)[^&\s\"'<]*", r"\1***", str(text))
+
+
 def _parse(payload: dict | str) -> Page:
     """API 응답(JSON)을 Page로 변환. 오류면 ApiError."""
     if isinstance(payload, str):
@@ -82,7 +87,7 @@ def _parse(payload: dict | str) -> Page:
         m = re.search(r"<(?:errMsg|returnAuthMsg)>([^<]+)<", payload)
         code = re.search(r"<returnAuthMsg>([^<]+)<", payload)
         key = code.group(1) if code else (m.group(1) if m else "")
-        raise ApiError(GATEWAY_ERRORS.get(key, f"API 오류: {key or payload[:200]}"))
+        raise ApiError(GATEWAY_ERRORS.get(key, f"API 오류: {key or redact(payload[:200])}"))
 
     if "OpenAPI_ServiceResponse" in payload:
         h = payload["OpenAPI_ServiceResponse"].get("cmmMsgHeader", {})
@@ -98,7 +103,7 @@ def _parse(payload: dict | str) -> Page:
         resp = next((v for v in payload.values() if isinstance(v, dict) and "header" in v), payload)
     header = resp.get("header")
     if not isinstance(header, dict):
-        raise ApiError(f"API 응답 형식을 알 수 없습니다: {str(payload)[:200]}")
+        raise ApiError(f"API 응답 형식을 알 수 없습니다: {redact(str(payload)[:200])}")
     code = str(header.get("resultCode", ""))
     if code not in ("00", "0"):
         msg = header.get("resultMsg", "")
@@ -144,7 +149,8 @@ class NaraClient:
             except ValueError:
                 payload = text
             return _parse(payload)
-        raise ApiError(f"나라장터 서버에 연결하지 못했습니다: {last_exc}")
+        # 예외 문자열에는 요청 URL(=인증키)이 들어 있으므로 종류만 보여준다
+        raise ApiError(f"나라장터 서버에 연결하지 못했습니다 ({type(last_exc).__name__}). 잠시 후 다시 시도하세요.")
 
     def _get_all(self, url: str, params: dict, max_pages: int = MAX_PAGES) -> list[dict]:
         rows: list[dict] = []
