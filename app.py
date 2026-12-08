@@ -13,7 +13,7 @@ import pandas as pd
 import streamlit as st
 
 from narajangter.api import (BID_OPERATIONS, MAX_BID_DAYS, MAX_DELIVERY_DAYS, MAX_PAGES, PAGE_SIZE, ApiError,
-                             NaraClient, add_contacts, split_periods, unique_institution_count)
+                             NaraClient, add_contacts, select_by_name, split_periods, unique_institution_count)
 from narajangter.tables import bids_table, delivery_table, institutions_table, latest_change_only, to_excel
 
 st.set_page_config(page_title="나라장터 수요기관 조회", page_icon="🏛️", layout="wide")
@@ -78,26 +78,39 @@ def fetch_bids(key: str, start: date, end: date, kinds: tuple[str, ...], name: s
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def fetch_deliveries(key: str, start: date, end: date, keyword: str, name: str, code: str,
-                     with_contacts: bool) -> tuple[pd.DataFrame, bool, str]:
-    """반환값: (표, 일부만 가져왔는지, 연락처 관련 안내문)"""
+def fetch_delivery_rows(key: str, start: date, end: date, name: str,
+                        code: str) -> tuple[list[dict], bool, int]:
+    """기간·수요기관 기준 납품요구 원자료(모든 변경차수). 건명은 여기서 거르지 않는다
+    → 검색어만 바꿔 다시 조회하면 API를 다시 부르지 않고 캐시를 쓴다.
+    반환값: (행, 일부만 가져왔는지, 기간 밖 변경을 확인하지 못한 건수)"""
     client = NaraClient(key)
-    rows = client.search_delivery_requests(start, end, name_keyword=keyword, dminstt_name=name,
-                                           dminstt_code=code)
+    rows = client.fetch_delivery_requests(start, end, dminstt_name=name, dminstt_code=code)
+    return rows, client.truncated, client.unverified_changes
+
+
+@st.cache_resource(ttl=3600)
+def contact_store() -> dict[str, dict]:
+    """수요기관코드 → 연락처(못 찾았으면 빈 dict). 공개 정보라 사용자 간에 같이 써도 된다."""
+    return {}
+
+
+def lookup_contacts(key: str, rows: list[dict]) -> tuple[dict[str, dict], str]:
+    """처음 보는 수요기관만 조회하고 결과를 저장해 둔다. 반환값: (연락처, 안내문)"""
+    store = contact_store()
+    todo = [r for r in rows if r.get("dminsttCd") and r.get("dminsttBizno") and r["dminsttCd"] not in store]
+    n = unique_institution_count(todo)
     note = ""
-    if with_contacts and rows:
-        n = unique_institution_count(rows)
-        if n > MAX_CONTACT_LOOKUPS:
-            note = (f"수요기관이 {n:,}곳이라 전화번호 조회를 건너뛰었습니다(최대 {MAX_CONTACT_LOOKUPS}곳). "
-                    "수요기관명을 넣거나 기간을 줄여 다시 조회하세요.")
-            rows = add_contacts(rows, {})
-        else:
-            try:
-                rows = add_contacts(rows, client.institution_contacts(rows))
-            except ApiError as e:
-                note = f"납품요구는 가져왔지만 수요기관 전화번호는 가져오지 못했습니다: {e}"
-                rows = add_contacts(rows, {})
-    return delivery_table(rows), client.truncated, note
+    if n > MAX_CONTACT_LOOKUPS:
+        note = (f"새로 조회할 수요기관이 {n:,}곳이라 전화번호 조회를 건너뛰었습니다(최대 {MAX_CONTACT_LOOKUPS}곳). "
+                "수요기관명을 넣거나 기간을 줄여 다시 조회하세요.")
+    elif n:
+        try:
+            found = NaraClient(key).institution_contacts(todo)
+            for code in {r["dminsttCd"] for r in todo}:
+                store[code] = found.get(code, {})
+        except ApiError as e:
+            note = f"납품요구는 가져왔지만 수요기관 전화번호는 가져오지 못했습니다: {e}"
+    return {r["dminsttCd"]: store[r["dminsttCd"]] for r in rows if r.get("dminsttCd") in store}, note
 
 
 def contacts_table(bids: pd.DataFrame) -> pd.DataFrame:
@@ -257,9 +270,14 @@ def delivery_tab(key: str) -> None:
             calls = len(split_periods(start, end, MAX_DELIVERY_DAYS))
             with st.spinner(f"납품요구를 가져오는 중… (API를 최소 {calls}번 호출합니다)"):
                 try:
-                    (st.session_state["dlvr_df"], st.session_state["dlvr_cut"],
-                     st.session_state["dlvr_note"]) = fetch_deliveries(
-                        key, start, end, keyword.strip(), name.strip(), code.strip(), with_contacts)
+                    rows, cut, unverified = fetch_delivery_rows(key, start, end, name.strip(), code.strip())
+                    rows = select_by_name(rows, keyword.strip())
+                    contacts, note = lookup_contacts(key, rows) if with_contacts else ({}, "")
+                    if unverified:
+                        note = (f"{unverified:,}건은 기간 이후의 변경 내역을 확인하지 못해 금액이 최신이 아닐 수 있습니다. "
+                                "기간을 줄여 다시 조회하세요. ") + note
+                    st.session_state["dlvr_df"] = delivery_table(add_contacts(rows, contacts))
+                    st.session_state["dlvr_cut"], st.session_state["dlvr_note"] = cut, note.strip()
                     st.session_state["dlvr_label"] = f"{keyword.strip()}_{start:%Y%m%d}-{end:%Y%m%d}"
                 except ApiError as e:
                     st.error(str(e))

@@ -3,7 +3,7 @@
 - 브랜치: `claude/peaceful-dirac-b4kj8i`
 - 리뷰 범위: `b0d38b9..HEAD` 중 `app.py`, `narajangter/`, `tests/`, `README.md`, `docs/`
 - **제외**: `.claude/skills/ui-ux-pro-max/` (외부 MIT 스킬을 복사한 것, 앱과 무관)
-- 실행: `pip install -r requirements-dev.txt && pytest -q` → 현재 **32 passed**
+- 실행: `pip install -r requirements-dev.txt && pytest -q` → 현재 **36 passed**
 
 ## 1. 기능 요약
 
@@ -13,17 +13,26 @@
 |---|---|---|
 | 🏢 수요기관 찾기 | 기관명 일부/코드로 검색 → 주소·전화·팩스·홈페이지·기관유형 → 엑셀. 이름이 정확히 같은 기관이 맨 위 | `app.py: institution_tab`, `api.py: search_institutions`, `tables.py: institutions_table` |
 | 📋 발주 조회 | 수요기관 + 기간 + 업무구분(물품/공사/용역/외자) → 입찰공고 목록, 담당자 연락처 요약 → 엑셀(3개 시트) | `app.py: bids_tab, contacts_table`, `api.py: search_bids` |
-| 📦 납품요구 검색 | 납품요구접수 기간(+수요기관)으로 받아 **납품요구건명을 앱에서 필터** → 수요기관 전화·팩스·주소를 붙여 표·엑셀 | `app.py: delivery_tab, fetch_deliveries`, `api.py: search_delivery_requests, filter_by_name, institution_contacts, add_contacts` |
+| 📦 납품요구 검색 | 납품요구접수 기간(+수요기관)으로 받아 **납품요구건명을 앱에서 필터** → 수요기관 전화·팩스·주소를 붙여 표·엑셀 | `app.py: delivery_tab, fetch_delivery_rows, lookup_contacts`, `api.py: fetch_delivery_requests, select_by_name, institution_contacts, add_contacts` |
 | 공통 | secrets/환경변수로 인증키 주입(없으면 사이드바 입력), 선택적 접속 비밀번호, 결과 1시간 캐시, 결과 잘림 경고 | `app.py: setting, check_password, get_service_key, fetch_*` |
 
 커밋 흐름: `b0d38b9` 앱 → `fcc0ee4` 외부 스킬(제외) → `a40a950` 검수 문서·한글 비밀번호 수정 → `d02d13e` 납품요구 탭·잘림 경고
-→ `a813e84` 수요기관 0건 버그 수정 → `896e1c1` 납품요구 수요기관 연락처 → 이후 이 문서 정리.
+→ `a813e84` 수요기관 0건 버그 수정 → `896e1c1` 납품요구 수요기관 연락처 → `c914f3a` 오류 메시지 인증키 가림·문서 정리
+→ 이후 **1차 Codex 리뷰 반영**(아래 0절).
+
+## 0. 1차 Codex 리뷰 반영 (리뷰 시점 `d02d13e`, 테스트 23개 기준)
+
+| 지적 | 조치 |
+|---|---|
+| 인증키 노출 가능성 | `c914f3a`에서 수정: 연결 오류 문자열(URL에 `serviceKey`)을 화면에 그대로 쓰지 않음, `redact()` |
+| 최신 차수 집계 오류 | 원인 2가지 수정. (1) 변경차수마다 접수일이 달라(실측) 기간 뒤 변경이 빠짐 → 기간 안 최신 차수가 `fnlDlvrReqYn=N`이면 `inqryDiv=2`(번호)로 전체 이력 재조회(`fetch_delivery_requests`, 최대 200건, 초과분은 화면 경고). 실측: 부산 11/1~10 기준 1,156건 중 33건 → 0건. (2) 건명 필터를 차수 단위로 하던 것을 번호 단위로(`select_by_name`) |
+| 검색어 변경 시 불필요한 재수집 | 원자료 캐시(`fetch_delivery_rows`: 기간·수요기관 키)와 건명 필터 분리, 연락처는 기관코드별 저장(`contact_store`). 실측: 첫 조회 62초 → 검색어 변경 16초(새 기관 연락처만) → 같은 검색어 1.6초 |
 
 ## 2. 검증 현황
 
 | 항목 | 결과 |
 |---|---|
-| 단위 테스트 | ✅ 32개. 응답 파싱(정상/게이트웨이 JSON·XML/`nkoneps` 래퍼), 페이지 넘김·잘림 플래그, 기간 분할(7일·28일·1년), 중복 제거, 건명 필터, 연락처 연결(정확한 코드만, 코드 재검색 폴백), 오류 메시지 인증키 가림, 엑셀 서식 |
+| 단위 테스트 | ✅ 36개. 응답 파싱(정상/게이트웨이 JSON·XML/`nkoneps` 래퍼), 페이지 넘김·잘림 플래그, 기간 분할(7일·28일·1년), 중복 제거, 건명 필터, 연락처 연결(정확한 코드만, 코드 재검색 폴백), 오류 메시지 인증키 가림, 엑셀 서식 |
 | 실제 API (유효 키, 2026-12-08) | ✅ 수요기관: "부산광역시" → 2,024곳, 본청(6260000, 051-888-2231) 1순위 |
 | | ✅ 납품요구: "책상" + 부산광역시, 7일 → 19행 / 30일 → 55건, 수요기관 13곳 중 13곳 전화 연결 |
 | | ❌ 입찰공고: 테스트 키가 해당 API 미신청이라 **실데이터 미검증** (명세 + 가짜 데이터로만 확인) |
@@ -66,7 +75,9 @@
 4. `api.py: _parse` — 래퍼 이름 무관하게 `header` 탐색, header 없으면 오류. 정상 응답을 오류로 오판할 여지.
 5. `api.py: _get_all` — `len(rows) >= totalCount` 또는 빈 페이지에서 종료, 50페이지 상한 시 `truncated`. 기간 분할 경계(`split_periods`) 누락·중복.
 6. `search_institutions` — 첫 해 순차 호출 후 6개 병렬. `requests.Session`을 스레드 간 공유. `institution_contacts`의 폴백이 내부에서 또 풀을 만듦(중첩 스레드풀).
-7. 납품요구 중복 제거 키 `(dlvrReqNo, dlvrReqChgOrd)`, 합계는 최신 차수만(`tables.py: latest_change_only`, 변경차수 문자열 정렬 "00"~"99" 가정).
+7. 납품요구 중복 제거 키 `(dlvrReqNo, dlvrReqChgOrd)`, 합계는 최신 차수만(`tables.py: latest_change_only`, 변경차수 문자열 정렬 "00"~"99" 가정, 실측 값은 문자열).
+   금액(`dlvrReqAmt`)은 변경 후 총액(실측: 71,135,000 → 01차 32,480,000, 증감 -38,655,000). 기간 밖 접수일의 최신 차수 행도 결과에 포함됨.
+   `contact_store`(`st.cache_resource`)는 사용자 간 공유되는 dict — 공개 정보만 담지만 동시성 문제 없는지.
 
 **호출 한도**
 8. 수요기관 검색 1회 ≈ 47호출, 연락처 폴백 1곳 ≈ 47호출(최대 5곳), 연락처 300곳 상한(`MAX_CONTACT_LOOKUPS`). 캐시 1시간. 더 아낄 방법.

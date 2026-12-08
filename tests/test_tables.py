@@ -72,3 +72,12 @@ def test_institutions_table_exact_match_first():
             {"dminsttCd": "4", "dminsttNm": "가나 부산광역시"}]
     df = institutions_table(rows, keyword="부산광역시")
     assert list(df["수요기관코드"]) == ["3", "2", "1", "4"]
+
+
+def test_latest_change_only_uses_completed_history_amount():
+    from narajangter.tables import delivery_table, latest_change_only
+    rows = [{"dlvrReqNo": "A", "dlvrReqChgOrd": "00", "dlvrReqRcptDate": "2026-11-02", "dlvrReqAmt": "71135000"},
+            {"dlvrReqNo": "A", "dlvrReqChgOrd": "01", "dlvrReqRcptDate": "2026-11-26", "dlvrReqAmt": "32480000"},
+            {"dlvrReqNo": "B", "dlvrReqChgOrd": "01", "dlvrReqRcptDate": "2026-11-03", "dlvrReqAmt": "0"}]
+    latest = latest_change_only(delivery_table(rows))
+    assert latest["납품요구금액(원)"].sum() == 32480000  # A는 01차 총액, B는 취소(0원)

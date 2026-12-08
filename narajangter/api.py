@@ -55,6 +55,7 @@ RESULT_CODE_HINTS = {
 
 FIRST_REGISTRATION_YEAR = 1980  # 수요기관 등록일이 있는 가장 이른 해 (실제 API로 확인)
 PARALLEL_REQUESTS = 6  # 동시에 보낼 요청 수 (API 허용 30tps 이내)
+MAX_COMPLETE_LOOKUPS = 200  # 기간 밖 변경차수 확인용 번호 조회 최대 횟수 (쇼핑몰 API 일 1,000회)
 
 
 class ApiError(Exception):
@@ -131,6 +132,7 @@ class NaraClient:
         self.session = session or requests.Session()
         self.timeout = timeout
         self.truncated = False  # 페이지 상한(MAX_PAGES)에 걸려 일부만 가져왔으면 True
+        self.unverified_changes = 0  # 기간 밖 변경차수를 확인하지 못한 납품요구 수
 
     # ---- 저수준 호출 -------------------------------------------------
     def _get(self, url: str, params: dict) -> Page:
@@ -246,12 +248,13 @@ class NaraClient:
         return found
 
     # ---- 납품요구(나라장터쇼핑몰) -------------------------------------------------
-    def search_delivery_requests(self, start: date, end: date, name_keyword: str = "",
-                                 dminstt_name: str = "", dminstt_code: str = "") -> list[dict]:
-        """납품요구접수일자 기간으로 납품요구를 가져와 납품요구건명으로 거른다.
+    def fetch_delivery_requests(self, start: date, end: date, dminstt_name: str = "", dminstt_code: str = "",
+                                complete_limit: int = MAX_COMPLETE_LOOKUPS) -> list[dict]:
+        """납품요구접수일자 기간(+수요기관)의 납품요구를 모든 변경차수와 함께 가져온다 (건명 필터 전).
 
-        API에 건명 검색 조건이 없어서, 받은 뒤 앱에서 건명을 걸러낸다.
-        기간은 한 번에 최대 1개월이라 28일씩 나눠 요청한다.
+        - 기간은 한 번에 최대 1개월이라 28일씩 나눠 요청한다.
+        - 변경차수마다 접수일이 다를 수 있어서(실측), 기간 안에서 본 마지막 차수가 최종(fnlDlvrReqYn=Y)이
+          아니면 기간 뒤에 변경이 있다는 뜻이다. 그런 번호는 납품요구번호로 전체 이력을 다시 조회한다.
         """
         if start > end:
             raise ApiError("시작일이 종료일보다 늦습니다.")
@@ -264,8 +267,46 @@ class NaraClient:
                 "dminsttNm": dminstt_name,
                 "dminsttCd": dminstt_code,
             }))
-        rows = filter_by_name(rows, "dlvrReqNm", name_keyword)
-        return dedupe(rows, ("dlvrReqNo", "dlvrReqChgOrd"))
+        rows = dedupe(rows, DELIVERY_KEYS)
+
+        stale = [no for no, r in latest_by_number(rows).items() if r.get("fnlDlvrReqYn") == "N"]
+        self.unverified_changes = max(0, len(stale) - complete_limit)
+
+        def history(no: str) -> list[dict]:
+            return self._get_all(DELIVERY_URL, {"inqryDiv": "2", "dlvrReqNo": no})  # 2: 납품요구번호 (기간 불필요)
+
+        with ThreadPoolExecutor(max_workers=PARALLEL_REQUESTS) as pool:
+            for more in pool.map(history, stale[:complete_limit]):
+                rows.extend(more)
+        return dedupe(rows, DELIVERY_KEYS)
+
+    def search_delivery_requests(self, start: date, end: date, name_keyword: str = "",
+                                 dminstt_name: str = "", dminstt_code: str = "") -> list[dict]:
+        """fetch_delivery_requests + 납품요구건명 필터 (API에 건명 검색 조건이 없어 앱에서 거른다)."""
+        rows = self.fetch_delivery_requests(start, end, dminstt_name=dminstt_name, dminstt_code=dminstt_code)
+        return select_by_name(rows, name_keyword)
+
+
+DELIVERY_KEYS = ("dlvrReqNo", "dlvrReqChgOrd")
+
+
+def latest_by_number(rows: list[dict]) -> dict[str, dict]:
+    """납품요구번호마다 변경차수가 가장 큰 행."""
+    latest: dict[str, dict] = {}
+    for r in rows:
+        no = r.get("dlvrReqNo")
+        if no not in latest or str(r.get("dlvrReqChgOrd", "")) > str(latest[no].get("dlvrReqChgOrd", "")):
+            latest[no] = r
+    return latest
+
+
+def select_by_name(rows: list[dict], keyword: str) -> list[dict]:
+    """건명이 keyword와 맞는 차수가 하나라도 있는 납품요구번호의 전체 변경 이력을 남긴다.
+
+    건명으로 먼저 거르면 건명이 바뀐 차수가 빠져 '최신 차수'가 틀어지므로, 번호 단위로 고른다.
+    """
+    matched = {r.get("dlvrReqNo") for r in filter_by_name(rows, "dlvrReqNm", keyword)}
+    return [r for r in rows if r.get("dlvrReqNo") in matched]
 
 
 def add_contacts(rows: list[dict], contacts: dict[str, dict]) -> list[dict]:

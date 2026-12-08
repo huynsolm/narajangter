@@ -307,3 +307,44 @@ def test_parse_unknown_payload_does_not_echo_key_like_text():
     with pytest.raises(ApiError) as exc:
         _parse("<html>serviceKey=SECRET123</html>")
     assert "SECRET123" not in str(exc.value)
+
+
+# ---- Codex 리뷰: 최신 차수 집계 (실측 2026-12-08: 차수마다 접수일이 다를 수 있고, 금액은 변경 후 총액) ----
+def _dl(no, chg, rcpt, amt, fnl, name="책상 구매"):
+    return {"dlvrReqNo": no, "dlvrReqChgOrd": chg, "dlvrReqRcptDate": rcpt, "dlvrReqAmt": amt,
+            "fnlDlvrReqYn": fnl, "dlvrReqNm": name, "dminsttCd": "1"}
+
+
+def test_fetch_delivery_completes_change_made_after_period():
+    # 실제 사례 R26TB02474590: 00차(11/02, 71,135,000, N) → 01차(11/26, 32,480,000, Y)
+    def handler(url, params):
+        if params["inqryDiv"] == "2":
+            assert params["dlvrReqNo"] == "A" and "inqryBgnDate" not in params
+            return ok([_dl("A", "00", "2026-11-02", "71135000", "N"), _dl("A", "01", "2026-11-26", "32480000", "Y")])
+        return ok([_dl("A", "00", "2026-11-02", "71135000", "N"), _dl("B", "00", "2026-11-03", "1000", "Y")])
+
+    s = FakeSession(handler)
+    client = NaraClient("k", session=s)
+    rows = client.fetch_delivery_requests(date(2026, 11, 1), date(2026, 11, 10))
+    assert sorted((r["dlvrReqNo"], r["dlvrReqChgOrd"]) for r in rows) == [("A", "00"), ("A", "01"), ("B", "00")]
+    assert sum(1 for _, p in s.calls if p["inqryDiv"] == "2") == 1  # 최종(Y)인 B는 재조회 안 함
+    assert client.unverified_changes == 0
+
+
+def test_fetch_delivery_complete_limit_reports_unverified():
+    def handler(url, params):
+        if params["inqryDiv"] == "2":
+            return ok([])
+        return ok([_dl(str(i), "00", "2026-11-02", "1", "N") for i in range(3)])
+
+    client = NaraClient("k", session=FakeSession(handler))
+    client.fetch_delivery_requests(date(2026, 11, 1), date(2026, 11, 2), complete_limit=1)
+    assert client.unverified_changes == 2
+
+
+def test_select_by_name_keeps_whole_history_when_any_change_matches():
+    from narajangter.api import select_by_name
+    rows = [_dl("A", "00", "d", "1", "N", name="책상 구매"), _dl("A", "01", "d", "2", "Y", name="사무가구 구매(변경)"),
+            _dl("B", "00", "d", "1", "Y", name="복사용지")]
+    out = select_by_name(rows, "책상")
+    assert [(r["dlvrReqNo"], r["dlvrReqChgOrd"]) for r in out] == [("A", "00"), ("A", "01")]
