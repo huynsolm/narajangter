@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+# 인증키가 들어 있는 파일 — 절대 GitHub에 올리지 마세요
+.streamlit/secrets.toml
+.env
+*.xlsx
