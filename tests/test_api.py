@@ -518,3 +518,12 @@ def test_budget_counts_retries_and_is_shared_by_parallel_requests(monkeypatch):
     client.search_procurement(date(2026, 1, 1), date(2026, 12, 31), item_no="5610170301")  # 14구간 × 여러 페이지
     assert len(s.calls) == 25 == budget.used  # 실패한 시도도 1회로 셈, 병렬이어도 넘지 않음
     assert client.budget_exhausted
+
+
+def test_normalize_period_handles_incomplete_range():
+    from narajangter.api import normalize_period
+    a, b = date(2026, 11, 1), date(2026, 11, 30)
+    assert normalize_period((a, b)) == (a, b)
+    assert normalize_period((a,)) == (a, a)  # 시작일만 고른 상태로 조회
+    assert normalize_period(a) == (a, a)
+    assert normalize_period(()) is None and normalize_period(None) is None  # 기간을 지운 상태

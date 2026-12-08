@@ -14,7 +14,8 @@ import streamlit as st
 
 from narajangter.api import (BID_OPERATIONS, CONTRACT_OPERATIONS, MAX_BID_DAYS, MAX_DELIVERY_DAYS, MAX_PAGES,
                              MAX_SPECIFIC_DAYS, PAGE_SIZE, ApiError, CallBudget, NaraClient, add_contacts, add_staff,
-                             clean_number, latest_order_rows, not_final_count, select_by_name, split_periods,
+                             clean_number, latest_order_rows, normalize_period, not_final_count, select_by_name,
+                             split_periods,
                              staff_summary, unique_institution_count, validate_procurement_input)
 from narajangter.tables import (bids_table, delivery_table, institutions_table, latest_change_only,
                                 procurement_table, staff_table, to_excel)
@@ -269,11 +270,13 @@ def bids_tab(key: str) -> None:
         submitted = st.form_submit_button("🔍 조회", type="primary")
 
     if submitted:
-        start, end = (period if isinstance(period, tuple) and len(period) == 2 else (period, period))
+        start, end = normalize_period(period) or (None, None)
         if not (name.strip() or code.strip()):
             st.warning("수요기관명 또는 코드를 입력하세요.")
         elif not kinds:
             st.warning("업무구분을 하나 이상 고르세요.")
+        elif start is None:
+            st.warning("조회 기간을 선택하세요.")
         elif (end - start).days + 1 > MAX_PERIOD_DAYS:
             st.warning(f"기간은 최대 {MAX_PERIOD_DAYS}일까지 조회할 수 있습니다.")
         else:
@@ -340,11 +343,12 @@ def delivery_tab(key: str) -> None:
         submitted = st.form_submit_button("🔍 조회", type="primary")
 
     if submitted:
-        start, end = (period if isinstance(period, tuple) and len(period) == 2 else (period, period))
-        days = (end - start).days + 1
+        start, end = normalize_period(period) or (None, None)
         if not keyword.strip():
             st.warning("납품요구건명에 찾을 단어를 입력하세요.")
-        elif days > MAX_DELIVERY_PERIOD_DAYS:
+        elif start is None:
+            st.warning("조회 기간을 선택하세요.")
+        elif (end - start).days + 1 > MAX_DELIVERY_PERIOD_DAYS:
             st.warning(f"기간은 최대 {MAX_DELIVERY_PERIOD_DAYS}일까지 조회할 수 있습니다.")
         else:
             if not (name.strip() or code.strip()):
@@ -416,11 +420,13 @@ def procurement_tab(key: str) -> None:
 
     if submitted:
         bizno, item_no = clean_number(bizno), clean_number(item_no)
-        start, end = (period if isinstance(period, tuple) and len(period) == 2 else (period, period))
+        start, end = normalize_period(period) or (None, None)
         mode = "or" if "OR" in mode_label else "and"
         problem = validate_procurement_input(bizno, item_no)
         if problem:
             st.warning(problem)
+        elif start is None:
+            st.warning("조회 기간을 선택하세요.")
         elif (end - start).days + 1 > MAX_PROCUREMENT_PERIOD_DAYS:
             st.warning(f"기간은 최대 {MAX_PROCUREMENT_PERIOD_DAYS}일까지 조회할 수 있습니다.")
         else:

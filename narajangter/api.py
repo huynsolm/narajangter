@@ -575,6 +575,19 @@ def dedupe(rows: list[dict], keys: tuple[str, ...]) -> list[dict]:
     return out
 
 
+def normalize_period(period) -> tuple[date, date] | None:
+    """기간 선택값 → (시작, 끝). 시작일만 고르면 하루로, 아무것도 안 고르면 None.
+
+    Streamlit 기간 선택기는 날짜를 하나만 고르면 1개짜리 튜플, 지우면 빈 튜플을 준다.
+    """
+    if isinstance(period, date):
+        return period, period
+    dates = [d for d in (period or ()) if isinstance(d, date)]
+    if not dates:
+        return None
+    return dates[0], dates[-1]
+
+
 def split_periods(start: date, end: date, days: int) -> list[tuple[date, date]]:
     """[start, end] 기간을 최대 days일씩(양 끝 포함) 나눈다."""
     out = []
