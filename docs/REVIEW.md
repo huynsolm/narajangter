@@ -4,6 +4,7 @@
 - 리뷰 범위: `b0d38b9..HEAD` 중 `app.py`, `narajangter/`, `tests/`, `README.md`, `docs/`
 - **제외**: `.claude/skills/ui-ux-pro-max/` (외부 MIT 스킬을 복사한 것, 앱과 무관)
 - 실행: `pip install -r requirements-dev.txt && pytest -q` → 현재 **40 passed**
+- **새 기능 제안(구현 전)**: `docs/PROPOSAL-corp-product-search.md` — 업체사업자번호 OR 세부품명번호 조회 탭. 5절 결정 사항에 의견 요청
 
 ## 1. 기능 요약
 
