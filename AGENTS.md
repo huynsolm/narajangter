@@ -5,8 +5,8 @@
 
 ## 구조
 
-- `app.py` — Streamlit 화면 (탭 3개: 수요기관 찾기 / 발주 조회 / 납품요구 검색), 설정·비밀번호·캐시
-- `narajangter/api.py` — API 호출: 기간 분할(입찰공고·계약정보 7일, 납품요구 28일), 페이지 넘김, 건명 필터, 오류 → 한국어 메시지(`ApiError`)
+- `app.py` — Streamlit 화면 (탭 4개: 수요기관 찾기 / 발주 조회 / 납품요구 검색 / 업체·품목 조달실적), 설정·비밀번호·캐시
+- `narajangter/api.py` — API 호출: 기간 분할(입찰공고·계약정보 7일, 납품요구·특정품목 28일), 호출 상한(`CallBudget`), 페이지 넘김, 건명 필터, 오류 → 한국어 메시지(`ApiError`)
 - `narajangter/tables.py` — 영문 필드 → 한글 열 변환, 엑셀(.xlsx) 생성·서식
 - `tests/` — pytest. 실제 API는 호출하지 않고 가짜 세션으로 검증
 - `.claude/skills/ui-ux-pro-max/` — 외부(MIT) 디자인 스킬을 그대로 복사한 것. **앱 코드가 아니며 리뷰 대상 아님**

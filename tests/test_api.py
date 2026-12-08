@@ -398,3 +398,123 @@ def test_staff_summary_and_add_staff():
     assert [(x["name"], x["count"], x["date"]) for x in summary] == [("가", 2, "2026-12-05"), ("나", 1, "2026-11-30")]
     out = add_staff([{"dminsttCd": "1"}, {"dminsttCd": "2"}], {"1": rows[0], "2": {}})
     assert out[0]["_staffNm"] == "가" and out[0]["_staffDept"] == "A" and out[1]["_staffNm"] == ""
+
+
+# ---- 업체·품목 조달실적 (특정품목조달내역) ----
+import threading
+
+import requests
+
+from narajangter.api import (WILDCARD_FAILED, CallBudget, clean_number, item_params, latest_order_rows,
+                             not_final_count, validate_procurement_input)
+
+
+def prow(no, order, sno, amt="100", fnl="Y", **kw):
+    return {"cntrctDlvrReqNo": no, "cntrctDlvrReqChgOrd": order, "prdctSno": sno, "prdctAmt": amt,
+            "fnlCntrctDlvrReqChgOrdYn": fnl, **kw}
+
+
+def test_procurement_input_validation_and_item_params():
+    assert clean_number(" 123-45-67890 ") == "1234567890"
+    assert validate_procurement_input("", "") != ""
+    assert validate_procurement_input("12345", "") != ""
+    assert validate_procurement_input("", "123") != ""
+    assert validate_procurement_input("1234567890", "") == ""
+    assert validate_procurement_input("", "56101703") == ""
+    assert item_params("5610170301") == {"inqryPrdctDiv": "2", "dtilPrdctClsfcNo": "5610170301"}
+    assert item_params("56101703") == {"inqryPrdctDiv": "1", "prdctClsfcNo": "56101703"}  # 8자리는 품명번호 칸
+
+
+def test_procurement_bizno_only_uses_wildcard_and_28_day_windows():
+    s = FakeSession(lambda url, p: ok([]))
+    NaraClient("k", session=s).search_procurement(date(2026, 11, 1), date(2026, 12, 7), bizno="1234567890")
+    assert len(s.calls) == 2  # 37일 → 28일 + 9일
+    for _, p in s.calls:
+        assert p["inqryPrdctDiv"] == "1" and p["prdctClsfcNoNm"] == "%" and p["bizRegNo"] == "1234567890"
+        assert "dtilPrdctClsfcNo" not in p
+    assert [(p["inqryBgnDate"], p["inqryEndDate"]) for _, p in s.calls] == [("20261101", "20261128"),
+                                                                           ("20261129", "20261207")]
+
+
+def test_procurement_and_sends_both_conditions_in_one_query():
+    s = FakeSession(lambda url, p: ok([prow("A", "00", "1")]))
+    rows = NaraClient("k", session=s).search_procurement(date(2026, 11, 1), date(2026, 11, 7),
+                                                         bizno="1234567890", item_no="5610170301", mode="and")
+    assert len(s.calls) == 1
+    p = s.calls[0][1]
+    assert p["bizRegNo"] == "1234567890" and p["dtilPrdctClsfcNo"] == "5610170301" and "prdctClsfcNoNm" not in p
+    assert rows[0]["_검색조건"] == "업체·품목"
+
+
+def test_procurement_or_unions_and_labels_rows():
+    def handler(url, p):
+        if p.get("bizRegNo"):
+            return ok([prow("A", "00", "1"), prow("B", "00", "1")])
+        return ok([prow("B", "00", "1"), prow("C", "00", "2")])
+
+    s = FakeSession(handler)
+    rows = NaraClient("k", session=s).search_procurement(date(2026, 11, 1), date(2026, 11, 7),
+                                                         bizno="1234567890", item_no="5610170301", mode="or")
+    assert sorted("bizRegNo" in p for _, p in s.calls) == [False, True]  # 업체 1번 + 품목 1번
+    assert {r["cntrctDlvrReqNo"]: r["_검색조건"] for r in rows} == {"A": "업체", "B": "업체·품목", "C": "품목"}
+
+
+def test_procurement_wildcard_failure_gives_guidance_not_fallback():
+    s = FakeSession(lambda url, p: {"response": {"header": {"resultCode": "08", "resultMsg": "필수값 입력 에러"}}})
+    with pytest.raises(ApiError, match="품목번호"):
+        NaraClient("k", session=s).search_procurement(date(2026, 11, 1), date(2026, 11, 7), bizno="1234567890")
+    assert len(s.calls) == 1  # 다른 방법으로 자동 재조회하지 않음
+    assert WILDCARD_FAILED.startswith("업체 전체 품목 조회를 사용할 수 없습니다")
+
+
+def test_latest_order_rows_drops_items_removed_in_later_order():
+    # 실측 형태: 01차는 전체 품목을 다시 주고, 빠진 품목은 0원, 새 품목은 새 순번
+    rows = [prow("A", "00", "2", "266000", "N"), prow("A", "00", "3", "35600", "N"), prow("A", "00", "4", "53200", "N"),
+            prow("A", "01", "2", "0"), prow("A", "01", "3", "35600"), prow("A", "01", "4", "106400"),
+            prow("A", "01", "5", "266200"),
+            prow("B", "00", "1", "500", "N"), prow("B", "00", "2", "300", "N")]  # B: 기간 뒤 변경 (최신이 N)
+    latest = latest_order_rows(rows)
+    assert sum(int(r["prdctAmt"]) for r in latest if r["cntrctDlvrReqNo"] == "A") == 0 + 35600 + 106400 + 266200
+    assert {r["cntrctDlvrReqChgOrd"] for r in latest if r["cntrctDlvrReqNo"] == "A"} == {"01"}
+    # 품목이 통째로 빠진 경우: 순번별 마지막 행을 쓰면 옛 금액이 살아남음 → 차수 단위라 남지 않음
+    gone = latest_order_rows([prow("C", "00", "1", "900", "N"), prow("C", "00", "2", "100", "N"), prow("C", "01", "2", "100")])
+    assert [(r["prdctSno"], r["prdctAmt"]) for r in gone] == [("2", "100")]
+    assert not_final_count(rows) == 1
+
+
+def test_procurement_budget_counts_pages_of_later_windows():
+    # 첫 기간은 1페이지, 뒤 기간은 페이지가 많음 → 첫 기간 추정으로는 못 막는 경우
+    def handler(url, p):
+        if p["inqryBgnDate"] == "20261101":
+            return ok([prow("X", "00", "1")])
+        return ok([prow(f"{p['inqryBgnDate']}-{p['pageNo']}-{i}", "00", "1") for i in range(100)], total=10_000)
+
+    s = FakeSession(handler)
+    budget = CallBudget(10)
+    client = NaraClient("k", session=s, budget=budget)
+    rows = client.search_procurement(date(2026, 11, 1), date(2027, 2, 20), item_no="5610170301")
+    assert len(s.calls) == 10 and budget.used == 10
+    assert client.budget_exhausted and len(rows) > 1
+
+
+def test_budget_counts_retries_and_is_shared_by_parallel_requests(monkeypatch):
+    monkeypatch.setattr("narajangter.api.time.sleep", lambda s: None)
+    lock = threading.Lock()
+    state = {"n": 0}
+
+    class Flaky(FakeSession):
+        def get(self, url, params=None, timeout=None):
+            with lock:
+                state["n"] += 1
+                fail = state["n"] % 2 == 0  # 두 번에 한 번 네트워크 오류 → 재시도
+            self.calls.append((url, dict(params)))
+            if fail:
+                raise requests.ConnectionError("boom")
+            return FakeResponse(self.handler(url, params))
+
+    s = Flaky(lambda url, p: ok([prow(p["inqryBgnDate"], "00", "1")], total=1_000))
+    budget = CallBudget(25)
+    client = NaraClient("k", session=s, budget=budget)
+    client.search_procurement(date(2026, 1, 1), date(2026, 12, 31), item_no="5610170301")  # 14구간 × 여러 페이지
+    assert len(s.calls) == 25 == budget.used  # 실패한 시도도 1회로 셈, 병렬이어도 넘지 않음
+    assert client.budget_exhausted

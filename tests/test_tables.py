@@ -94,3 +94,20 @@ def test_staff_table_and_delivery_staff_columns():
     assert ws.cell(row=3, column=col).hyperlink.target == "https://x"
     d = delivery_table([{"dlvrReqNo": "R1", "_staffDept": "행정실", "_staffNm": "가", "_staffTel": "051"}])
     assert d.iloc[0]["담당부서(최근 계약)"] == "행정실" and d.iloc[0]["담당자(최근 계약)"] == "가"
+
+
+def test_procurement_table_columns_and_order():
+    from narajangter.tables import procurement_table
+    rows = [{"cntrctDlvrReqDate": "20261110", "cntrctDlvrReqNo": "A", "cntrctDlvrReqChgOrd": "00", "prdctSno": "10",
+             "prdctAmt": "844000", "prdctQty": "4", "bizno": "1321087958", "_검색조건": "업체"},
+            {"cntrctDlvrReqDate": "20261110", "cntrctDlvrReqNo": "A", "cntrctDlvrReqChgOrd": "00", "prdctSno": "2",
+             "prdctAmt": "100", "prdctQty": "1", "bizno": "1321087958", "_검색조건": "업체"},
+            {"cntrctDlvrReqDate": "20261201", "cntrctDlvrReqNo": "B", "cntrctDlvrReqChgOrd": "00", "prdctSno": "1",
+             "prdctAmt": "5", "prdctQty": "1", "bizno": "1", "_검색조건": "품목"}]
+    df = procurement_table(rows)
+    assert list(df["계약납품요구번호"]) == ["B", "A", "A"]
+    assert list(df["물품순번"]) == ["1", "2", "10"]  # 순번은 숫자 순
+    assert df["금액(원)"].sum() == 844105 and df.iloc[0]["검색조건"] == "품목"
+    ws = load_workbook(io.BytesIO(to_excel({"조달실적": df})))["조달실적"]
+    headers = [c.value for c in ws[1]]
+    assert ws.cell(row=2, column=headers.index("업체사업자등록번호") + 1).value == "1"  # 번호는 문자열 유지

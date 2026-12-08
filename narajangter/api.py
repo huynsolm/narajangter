@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -22,6 +23,8 @@ USER_INFO_URL = "https://apis.data.go.kr/1230000/ao/UsrInfoService02/getDminsttI
 BID_BASE_URL = "https://apis.data.go.kr/1230000/ad/BidPublicInfoService02"
 # 나라장터쇼핑몰 품목정보 서비스 > 납품요구정보 현황 목록조회
 DELIVERY_URL = "https://apis.data.go.kr/1230000/at/ShoppingMallPrdctInfoService/getDlvrReqInfoList"
+# 나라장터쇼핑몰 품목정보 서비스 > 특정품목조달내역 목록 조회 (업체사업자번호·세부품명번호 검색)
+SPECIFIC_URL = "https://apis.data.go.kr/1230000/at/ShoppingMallPrdctInfoService/getSpcifyPrdlstPrcureInfoList"
 CONTRACT_BASE_URL = "https://apis.data.go.kr/1230000/ao/CntrctInfoService"
 
 # 업무구분 → '나라장터검색조건에 의한 계약현황 조회' 오퍼레이션 (외자는 기관 자체계약이 드물어 제외)
@@ -41,6 +44,7 @@ BID_OPERATIONS = {
 
 MAX_BID_DAYS = 7  # 입찰공고 API는 한 번에 최대 7일까지만 조회 가능 (2026.11.10 변경)
 MAX_CONTRACT_DAYS = 7  # 계약정보 API도 최대 7일 (2026.11.10 변경, 실측: 8일이면 결과코드 07)
+MAX_SPECIFIC_DAYS = 28  # 명세는 12개월이지만 업체 전체('%') 검색이 느려(실측: 6개월 44초, 12개월 시간 초과) 28일씩
 MAX_DELIVERY_DAYS = 28  # 납품요구 API는 '최대 1개월' → 2월도 안전하도록 28일 단위
 PAGE_SIZE = 100
 MAX_PAGES = 50  # 한 번 요청에서 가져올 최대 페이지 (트래픽 보호용)
@@ -71,6 +75,29 @@ MAX_COMPLETE_LOOKUPS = 200  # 기간 밖 변경차수 확인용 번호 조회 �
 
 class ApiError(Exception):
     """API가 오류를 돌려줬을 때 (사용자에게 그대로 보여줄 메시지)."""
+
+
+class BudgetExhausted(ApiError):
+    """이번 조회에 허용한 호출 수를 다 썼을 때."""
+
+
+class CallBudget:
+    """한 번의 조회가 쓸 수 있는 실제 HTTP 호출 수 상한. 재시도·페이지 넘김·병렬 요청이 모두 같은 예산을 쓴다."""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self.used = 0
+        self._lock = threading.Lock()
+
+    def take(self) -> bool:
+        with self._lock:
+            if self.used >= self.limit:
+                return False
+            self.used += 1
+            return True
+
+
+WILDCARD_FAILED = ("업체 전체 품목 조회를 사용할 수 없습니다. 품목번호(세부품명번호)를 함께 입력하세요.")
 
 
 @dataclass
@@ -136,7 +163,8 @@ def _parse(payload: dict | str) -> Page:
 
 
 class NaraClient:
-    def __init__(self, service_key: str, session: requests.Session | None = None, timeout: int = 30):
+    def __init__(self, service_key: str, session: requests.Session | None = None, timeout: int = 30,
+                 budget: CallBudget | None = None):
         self.key = normalize_key(service_key)
         if not self.key:
             raise ApiError("인증키가 없습니다. 공공데이터포털에서 받은 인증키를 설정하세요.")
@@ -144,12 +172,16 @@ class NaraClient:
         self.timeout = timeout
         self.truncated = False  # 페이지 상한(MAX_PAGES)에 걸려 일부만 가져왔으면 True
         self.unverified_changes = 0  # 기간 밖 변경차수를 확인하지 못한 납품요구 수
+        self.budget = budget  # 있으면 실제 호출(재시도 포함)마다 1씩 쓰고, 다 쓰면 BudgetExhausted
+        self.budget_exhausted = False  # 예산을 다 써서 일부만 가져왔으면 True
 
     # ---- 저수준 호출 -------------------------------------------------
     def _get(self, url: str, params: dict) -> Page:
         query = {"serviceKey": self.key, "type": "json", **{k: v for k, v in params.items() if v not in (None, "")}}
         last_exc: Exception | None = None
         for attempt in range(3):
+            if self.budget and not self.budget.take():
+                raise BudgetExhausted(f"이번 조회에 허용된 호출 수({self.budget.limit}회)를 다 썼습니다.")
             try:
                 r = self.session.get(url, params=query, timeout=self.timeout)
             except requests.RequestException as e:  # 네트워크 일시 오류 → 재시도
@@ -168,7 +200,11 @@ class NaraClient:
     def _get_all(self, url: str, params: dict, max_pages: int = MAX_PAGES) -> list[dict]:
         rows: list[dict] = []
         for page_no in range(1, max_pages + 1):
-            page = self._get(url, {**params, "pageNo": page_no, "numOfRows": PAGE_SIZE})
+            try:
+                page = self._get(url, {**params, "pageNo": page_no, "numOfRows": PAGE_SIZE})
+            except BudgetExhausted:  # 예산을 다 쓰면 지금까지 받은 것만 돌려준다 (부분 결과)
+                self.budget_exhausted = True
+                return rows
             rows.extend(page.items)
             if not page.items or len(rows) >= page.total_count:
                 break
@@ -305,6 +341,51 @@ class NaraClient:
         with ThreadPoolExecutor(max_workers=PARALLEL_REQUESTS) as pool:
             return dict(pool.map(one, codes))
 
+    # ---- 업체·품목 조달실적 (특정품목조달내역) -------------------------------------------------
+    def search_procurement(self, start: date, end: date, bizno: str = "", item_no: str = "",
+                           mode: str = "and", dminstt_name: str = "") -> list[dict]:
+        """업체사업자번호와/또는 품목번호로 조달실적(계약·납품요구의 물품 행, 변경차수 포함)을 가져온다.
+
+        - 하나만 넣으면 그 조건으로 조회. 둘 다 넣으면 mode="and"(그 업체의 그 품목, API에 함께 전달)
+          또는 mode="or"(업체 전체 실적 + 품목 전체 실적의 합집합).
+        - 업체만으로 조회할 때는 품명 '%'(와일드카드)를 쓴다. 명세에 없는 동작(실측)이라
+          실패하면 다른 방법으로 자동 대체하지 않고 WILDCARD_FAILED를 안내한다.
+        - 행마다 _검색조건(업체/품목/업체·품목)을 붙이고 (번호, 차수, 물품순번)으로 합친다.
+        """
+        if start > end:
+            raise ApiError("시작일이 종료일보다 늦습니다.")
+        if not (bizno or item_no):
+            raise ApiError("업체사업자등록번호나 품목번호 중 하나는 입력하세요.")
+        item = item_params(item_no) if item_no else {}
+        base = {"inqryDiv": "1", "dminsttNm": dminstt_name}  # 1: 계약납품요구일자
+        wildcard = {"inqryPrdctDiv": "1", "prdctClsfcNoNm": "%"}
+        if bizno and item_no and mode == "and":
+            queries = [("업체·품목", {**item, "bizRegNo": bizno})]
+        else:
+            queries = []
+            if bizno:
+                queries.append(("업체", {**wildcard, "bizRegNo": bizno}))
+            if item_no:
+                queries.append(("품목", item))
+        tasks = [(label, {**base, **params, "inqryBgnDate": f"{a:%Y%m%d}", "inqryEndDate": f"{b:%Y%m%d}"})
+                 for label, params in queries for a, b in split_periods(start, end, MAX_SPECIFIC_DAYS)]
+
+        def run(task: tuple[str, dict]) -> list[dict]:
+            label, params = task
+            try:
+                rows = self._get_all(SPECIFIC_URL, params)
+            except ApiError as e:
+                if params.get("prdctClsfcNoNm") == "%" and not isinstance(e, BudgetExhausted):
+                    raise ApiError(f"{WILDCARD_FAILED} ({e})") from e
+                raise
+            return [{**r, "_검색조건": label} for r in rows]
+
+        found = run(tasks[0])  # 먼저 1번: 인증키 오류 등이면 여기서 멈춰 호출을 아낀다
+        with ThreadPoolExecutor(max_workers=PARALLEL_REQUESTS) as pool:
+            for rows in pool.map(run, tasks[1:]):
+                found.extend(rows)
+        return merge_by_key(found, SPECIFIC_KEYS)
+
     # ---- 납품요구(나라장터쇼핑몰) -------------------------------------------------
     def fetch_delivery_requests(self, start: date, end: date, dminstt_name: str = "", dminstt_code: str = "",
                                 complete_limit: int = MAX_COMPLETE_LOOKUPS) -> list[dict]:
@@ -346,6 +427,62 @@ class NaraClient:
 
 
 DELIVERY_KEYS = ("dlvrReqNo", "dlvrReqChgOrd")
+SPECIFIC_KEYS = ("cntrctDlvrReqNo", "cntrctDlvrReqChgOrd", "prdctSno")  # 실측: 이 조합이 행마다 유일
+
+
+def clean_number(value: str) -> str:
+    """하이픈·공백을 뺀다. 예) '123-45-67890' → '1234567890'"""
+    return re.sub(r"[\s-]", "", value or "")
+
+
+def validate_procurement_input(bizno: str, item_no: str) -> str:
+    """입력이 틀렸으면 안내문, 맞으면 빈 문자열 (API를 부르기 전에 검사)."""
+    if not (bizno or item_no):
+        return "업체사업자등록번호나 품목번호 중 하나는 입력하세요."
+    if bizno and not re.fullmatch(r"\d{10}", bizno):
+        return "업체사업자등록번호는 숫자 10자리입니다. 예) 123-45-67890"
+    if item_no and not re.fullmatch(r"\d{8}|\d{10}", item_no):
+        return "품목번호는 세부품명번호 숫자 10자리(또는 품명번호 8자리)입니다. 예) 5610170301"
+    return ""
+
+
+def item_params(item_no: str) -> dict:
+    """10자리 = 세부품명번호(조회물품구분 2), 8자리 = 물품분류번호(구분 1).
+    실측: 8자리를 세부품명번호 칸에 넣으면 0건."""
+    if len(item_no) == 10:
+        return {"inqryPrdctDiv": "2", "dtilPrdctClsfcNo": item_no}
+    return {"inqryPrdctDiv": "1", "prdctClsfcNo": item_no}
+
+
+def merge_by_key(rows: list[dict], keys: tuple[str, ...]) -> list[dict]:
+    """같은 행이 두 조건(업체/품목)에 모두 걸리면 1행으로 합치고 _검색조건을 '업체·품목'으로."""
+    merged: dict[tuple, dict] = {}
+    for r in rows:
+        k = tuple(r.get(x) for x in keys)
+        if k in merged and merged[k]["_검색조건"] != r["_검색조건"]:
+            merged[k]["_검색조건"] = "업체·품목"
+        merged.setdefault(k, r)
+    return list(merged.values())
+
+
+def latest_order_rows(rows: list[dict]) -> list[dict]:
+    """번호마다 '조회 기간 안에서 가장 큰 변경차수'의 행만 남긴다.
+
+    실측: 후속 차수는 바뀌지 않은 품목까지 전체 품목을 다시 주고, 빠진 품목은 수량·금액 0으로 준다.
+    그래서 품목순번별 마지막 행이 아니라 '최신 차수의 행 전체'를 써야 빠진 품목이 옛 금액으로 남지 않는다.
+    기간 뒤의 변경은 알 수 없다(현재 최종 금액이 아님).
+    """
+    top: dict[str, str] = {}
+    for r in rows:
+        no, order = r.get("cntrctDlvrReqNo"), str(r.get("cntrctDlvrReqChgOrd", ""))
+        if order > top.get(no, ""):
+            top[no] = order
+    return [r for r in rows if str(r.get("cntrctDlvrReqChgOrd", "")) == top.get(r.get("cntrctDlvrReqNo"))]
+
+
+def not_final_count(rows: list[dict]) -> int:
+    """기간 안 최신 차수가 최종 차수가 아닌(=기간 뒤에 변경이 있는) 번호 수."""
+    return len({r.get("cntrctDlvrReqNo") for r in latest_order_rows(rows) if r.get("fnlCntrctDlvrReqChgOrdYn") == "N"})
 
 
 def latest_by_number(rows: list[dict]) -> dict[str, dict]:
