@@ -5,8 +5,8 @@
 
 ## 구조
 
-- `app.py` — Streamlit 화면 (탭 2개: 수요기관 찾기 / 발주 조회), 설정·비밀번호·캐시
-- `narajangter/api.py` — API 호출: 7일 단위 기간 분할, 페이지 넘김, 오류 → 한국어 메시지(`ApiError`)
+- `app.py` — Streamlit 화면 (탭 3개: 수요기관 찾기 / 발주 조회 / 납품요구 검색), 설정·비밀번호·캐시
+- `narajangter/api.py` — API 호출: 기간 분할(입찰공고 7일, 납품요구 28일), 페이지 넘김, 건명 필터, 오류 → 한국어 메시지(`ApiError`)
 - `narajangter/tables.py` — 영문 필드 → 한글 열 변환, 엑셀(.xlsx) 생성·서식
 - `tests/` — pytest. 실제 API는 호출하지 않고 가짜 세션으로 검증
 - `.claude/skills/ui-ux-pro-max/` — 외부(MIT) 디자인 스킬을 그대로 복사한 것. **앱 코드가 아니며 리뷰 대상 아님**
@@ -28,7 +28,7 @@ streamlit run app.py   # SERVICE_KEY 필요 (.streamlit/secrets.toml 또는 환�
 ## Review guidelines
 
 - 리뷰 범위는 `app.py`, `narajangter/`, `tests/`, 문서(`README.md`, `docs/`). `.claude/skills/`는 제외.
-- 우선순위: (1) 인증키 노출·비밀번호 우회 등 보안 (2) API 명세와 불일치(엔드포인트, 파라미터, 7일 제한)
+- 우선순위: (1) 인증키 노출·비밀번호 우회 등 보안 (2) API 명세와 불일치(엔드포인트, 파라미터, 기간 제한)
   (3) 데이터 누락(페이지 넘김, 기간 경계, 중복 제거) (4) 하루 호출 한도를 낭비하는 동작 (5) 엑셀 결과 오류.
 - 실제 인증키로는 아직 실행해 보지 않았다. 응답 형태 가정은 `narajangter/api.py`의 `_parse`에 모여 있다.
 - 자세한 검수 체크리스트: `docs/REVIEW.md`.

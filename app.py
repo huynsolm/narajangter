@@ -12,12 +12,16 @@ from datetime import date, timedelta
 import pandas as pd
 import streamlit as st
 
-from narajangter.api import BID_OPERATIONS, MAX_BID_DAYS, ApiError, NaraClient, split_periods
-from narajangter.tables import bids_table, institutions_table, to_excel
+from narajangter.api import (BID_OPERATIONS, MAX_BID_DAYS, MAX_DELIVERY_DAYS, MAX_PAGES, PAGE_SIZE, ApiError,
+                             NaraClient, split_periods)
+from narajangter.tables import bids_table, delivery_table, institutions_table, latest_change_only, to_excel
 
 st.set_page_config(page_title="나라장터 수요기관 조회", page_icon="🏛️", layout="wide")
 
 MAX_PERIOD_DAYS = 180
+MAX_DELIVERY_PERIOD_DAYS = 365
+TRUNCATED_MSG = (f"⚠️ 결과가 너무 많아 한 기간당 최대 {MAX_PAGES * PAGE_SIZE:,}건까지만 가져왔습니다. "
+                 "일부가 빠졌을 수 있으니 기간을 줄이거나 수요기관을 지정해 다시 조회하세요.")
 
 
 # ------------------------------------------------------------------ 설정값
@@ -57,17 +61,28 @@ def get_service_key() -> str:
 
 
 # ------------------------------------------------------------------ API 호출 (1시간 캐시: 같은 조회는 호출 횟수 절약)
+# 반환값: (표, 일부만 가져왔는지 여부)
 @st.cache_data(ttl=3600, show_spinner=False)
-def fetch_institutions(key: str, name: str, code: str) -> pd.DataFrame:
-    return institutions_table(NaraClient(key).search_institutions(name=name, code=code))
+def fetch_institutions(key: str, name: str, code: str) -> tuple[pd.DataFrame, bool]:
+    client = NaraClient(key)
+    return institutions_table(client.search_institutions(name=name, code=code)), client.truncated
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_bids(key: str, start: date, end: date, kinds: tuple[str, ...], name: str, code: str,
-               keyword: str) -> pd.DataFrame:
-    rows = NaraClient(key).search_bids(start, end, list(kinds), dminstt_name=name,
-                                       dminstt_code=code, keyword=keyword)
-    return bids_table(rows)
+               keyword: str) -> tuple[pd.DataFrame, bool]:
+    client = NaraClient(key)
+    rows = client.search_bids(start, end, list(kinds), dminstt_name=name, dminstt_code=code, keyword=keyword)
+    return bids_table(rows), client.truncated
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_deliveries(key: str, start: date, end: date, keyword: str, name: str,
+                     code: str) -> tuple[pd.DataFrame, bool]:
+    client = NaraClient(key)
+    rows = client.search_delivery_requests(start, end, name_keyword=keyword, dminstt_name=name,
+                                           dminstt_code=code)
+    return delivery_table(rows), client.truncated
 
 
 def contacts_table(bids: pd.DataFrame) -> pd.DataFrame:
@@ -97,7 +112,8 @@ def institution_tab(key: str) -> None:
         else:
             with st.spinner("수요기관 정보를 가져오는 중…"):
                 try:
-                    st.session_state["inst_df"] = fetch_institutions(key, name.strip(), code.strip())
+                    st.session_state["inst_df"], st.session_state["inst_cut"] = fetch_institutions(
+                        key, name.strip(), code.strip())
                 except ApiError as e:
                     st.error(str(e))
 
@@ -108,6 +124,8 @@ def institution_tab(key: str) -> None:
         st.info("검색 결과가 없습니다. 기관명을 더 짧게 입력해 보세요.")
         return
 
+    if st.session_state.get("inst_cut"):
+        st.warning(TRUNCATED_MSG)
     st.write(f"**{len(df):,}개 기관**  ·  행을 클릭해 선택하면 '발주 조회' 탭에 자동으로 채워집니다.")
     event = st.dataframe(
         df, use_container_width=True, hide_index=True, on_select="rerun", selection_mode="single-row",
@@ -154,8 +172,8 @@ def bids_tab(key: str) -> None:
             calls = len(split_periods(start, end, MAX_BID_DAYS)) * len(kinds)
             with st.spinner(f"입찰공고를 가져오는 중… (API를 약 {calls}번 이상 호출합니다)"):
                 try:
-                    st.session_state["bid_df"] = fetch_bids(key, start, end, tuple(kinds),
-                                                            name.strip(), code.strip(), keyword.strip())
+                    st.session_state["bid_df"], st.session_state["bid_cut"] = fetch_bids(
+                        key, start, end, tuple(kinds), name.strip(), code.strip(), keyword.strip())
                     st.session_state["bid_label"] = f"{name or code}_{start:%Y%m%d}-{end:%Y%m%d}"
                 except ApiError as e:
                     st.error(str(e))
@@ -167,6 +185,8 @@ def bids_tab(key: str) -> None:
         st.info("해당 기간에 공고가 없습니다. 기간을 늘리거나 업무구분을 추가해 보세요.")
         return
 
+    if st.session_state.get("bid_cut"):
+        st.warning(TRUNCATED_MSG)
     m1, m2, m3 = st.columns(3)
     m1.metric("공고 건수", f"{len(df):,}건")
     m2.metric("추정가격 합계", f"{df['추정가격(원)'].sum():,.0f}원")
@@ -191,6 +211,67 @@ def bids_tab(key: str) -> None:
                        file_name=f"발주_{label}.xlsx", type="primary")
 
 
+def delivery_tab(key: str) -> None:
+    st.subheader("납품요구 검색 (나라장터쇼핑몰)")
+    st.caption("납품요구건명에 들어간 단어로 찾습니다. 여러 단어를 띄어 쓰면 모두 포함된 건만 보여줍니다. "
+               "예) 책상 의자 · 자료는 접수일 하루 뒤부터 조회됩니다.")
+    picked = st.session_state.get("picked_inst") or {}
+    today = date.today()
+    with st.form("dlvr_form"):
+        keyword = st.text_input("납품요구건명 (필수)")
+        c1, c2, c3 = st.columns([2, 1, 2])
+        name = c1.text_input("수요기관명 (선택, 넣으면 빨라집니다)", value=picked.get("수요기관명", ""))
+        code = c2.text_input("수요기관코드 (선택)", value=picked.get("수요기관코드", ""), key="dlvr_code")
+        period = c3.date_input("납품요구접수 기간", value=(today - timedelta(days=30), today),
+                               max_value=today, format="YYYY-MM-DD", key="dlvr_period")
+        submitted = st.form_submit_button("🔍 조회", type="primary")
+
+    if submitted:
+        start, end = (period if isinstance(period, tuple) and len(period) == 2 else (period, period))
+        days = (end - start).days + 1
+        if not keyword.strip():
+            st.warning("납품요구건명에 찾을 단어를 입력하세요.")
+        elif days > MAX_DELIVERY_PERIOD_DAYS:
+            st.warning(f"기간은 최대 {MAX_DELIVERY_PERIOD_DAYS}일까지 조회할 수 있습니다.")
+        else:
+            if not (name.strip() or code.strip()):
+                st.info("수요기관을 지정하지 않으면 전국 납품요구를 모두 받아서 거르므로 오래 걸리고 "
+                        "하루 호출 한도를 많이 씁니다. 가능하면 기간을 짧게 잡으세요.")
+            calls = len(split_periods(start, end, MAX_DELIVERY_DAYS))
+            with st.spinner(f"납품요구를 가져오는 중… (API를 최소 {calls}번 호출합니다)"):
+                try:
+                    st.session_state["dlvr_df"], st.session_state["dlvr_cut"] = fetch_deliveries(
+                        key, start, end, keyword.strip(), name.strip(), code.strip())
+                    st.session_state["dlvr_label"] = f"{keyword.strip()}_{start:%Y%m%d}-{end:%Y%m%d}"
+                except ApiError as e:
+                    st.error(str(e))
+
+    df: pd.DataFrame | None = st.session_state.get("dlvr_df")
+    if df is None:
+        return
+    if st.session_state.get("dlvr_cut"):
+        st.warning(TRUNCATED_MSG)
+    if df.empty:
+        st.info("조건에 맞는 납품요구가 없습니다. 단어를 줄이거나 기간을 늘려 보세요.")
+        return
+
+    latest = latest_change_only(df)
+    m1, m2, m3 = st.columns(3)
+    m1.metric("납품요구 건수", f"{len(latest):,}건", help="같은 납품요구번호의 변경차수는 1건으로 셉니다.")
+    m2.metric("납품요구금액 합계", f"{latest['납품요구금액(원)'].sum():,.0f}원", help="각 건의 최종 변경차수 금액 기준")
+    m3.metric("업체 수", f"{latest['업체명'].nunique():,}곳")
+
+    only_latest = st.toggle("변경차수는 최신 것만 보기", value=True)
+    shown = latest if only_latest else df
+    st.dataframe(shown, use_container_width=True, hide_index=True, column_config={
+        "납품요구금액(원)": st.column_config.NumberColumn(format="localized"),
+        "납품요구수량": st.column_config.NumberColumn(format="localized"),
+    })
+    label = st.session_state.get("dlvr_label", "납품요구")
+    st.download_button("📥 엑셀 다운로드", to_excel({"납품요구": shown}),
+                       file_name=f"납품요구_{label}.xlsx", type="primary")
+
+
 def main() -> None:
     if not check_password():
         return
@@ -202,11 +283,13 @@ def main() -> None:
         st.info("왼쪽 사이드바에 인증키를 입력하거나, 관리자가 SERVICE_KEY를 설정해야 사용할 수 있습니다.")
         return
 
-    tab1, tab2 = st.tabs(["🏢 수요기관 찾기", "📋 발주 조회"])
+    tab1, tab2, tab3 = st.tabs(["🏢 수요기관 찾기", "📋 발주 조회", "📦 납품요구 검색"])
     with tab1:
         institution_tab(key)
     with tab2:
         bids_tab(key)
+    with tab3:
+        delivery_tab(key)
 
 
 main()

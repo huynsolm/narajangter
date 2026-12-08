@@ -142,3 +142,64 @@ def test_dedupe_bids():
 def test_missing_key():
     with pytest.raises(ApiError):
         NaraClient("  ")
+
+
+# ---- 납품요구 ---------------------------------------------------------------
+from narajangter.api import MAX_PAGES, filter_by_name  # noqa: E402
+
+
+def test_filter_by_name_all_words_ignoring_spaces_and_case():
+    rows = [{"dlvrReqNm": "2026년 사무용 책상 및 의자 구매"}, {"dlvrReqNm": "책상 구매"},
+            {"dlvrReqNm": "LED 조명 교체"}]
+    assert filter_by_name(rows, "dlvrReqNm", "책상 의자") == [rows[0]]
+    assert filter_by_name(rows, "dlvrReqNm", "사무용책상") == [rows[0]]  # 띄어쓰기 무시
+    assert filter_by_name(rows, "dlvrReqNm", "led") == [rows[2]]  # 대소문자 무시
+    assert filter_by_name(rows, "dlvrReqNm", "  ") == rows
+
+
+def test_search_delivery_requests_splits_month_and_filters_name():
+    def handler(url, params):
+        return ok([
+            {"dlvrReqNo": f"R{params['inqryBgnDate']}", "dlvrReqChgOrd": "00", "dlvrReqNm": "사무용 책상 구매"},
+            {"dlvrReqNo": f"X{params['inqryBgnDate']}", "dlvrReqChgOrd": "00", "dlvrReqNm": "복사용지 구매"},
+        ])
+
+    s = FakeSession(handler)
+    rows = NaraClient("k", session=s).search_delivery_requests(
+        date(2026, 1, 1), date(2026, 2, 28), name_keyword="책상", dminstt_name="강원대학교")
+    # 59일 → 28일 단위 3번 (1/1~1/28, 1/29~2/25, 2/26~2/28)
+    assert len(s.calls) == 3
+    url, params = s.calls[0]
+    assert url.endswith("ShoppingMallPrdctInfoService/getDlvrReqInfoList")
+    assert params["inqryDiv"] == "1" and params["dminsttNm"] == "강원대학교"
+    assert params["inqryBgnDate"] == "20260101" and params["inqryEndDate"] == "20260128"
+    assert s.calls[2][1]["inqryBgnDate"] == "20260226" and s.calls[2][1]["inqryEndDate"] == "20260228"
+    assert "dminsttCd" not in params
+    assert [r["dlvrReqNm"] for r in rows] == ["사무용 책상 구매"] * 3
+
+
+def test_delivery_dedupes_same_number_and_change_order_only():
+    def handler(url, params):
+        return ok([{"dlvrReqNo": "A", "dlvrReqChgOrd": "00", "dlvrReqNm": "책상"},
+                   {"dlvrReqNo": "A", "dlvrReqChgOrd": "00", "dlvrReqNm": "책상"},
+                   {"dlvrReqNo": "A", "dlvrReqChgOrd": "01", "dlvrReqNm": "책상"}])
+
+    rows = NaraClient("k", session=FakeSession(handler)).search_delivery_requests(
+        date(2026, 1, 1), date(2026, 1, 5), name_keyword="책상")
+    assert [(r["dlvrReqNo"], r["dlvrReqChgOrd"]) for r in rows] == [("A", "00"), ("A", "01")]
+
+
+def test_truncated_flag_when_page_cap_reached():
+    def handler(url, params):
+        return ok([{"i": params["pageNo"], "k": n} for n in range(100)], total=10**6)
+
+    client = NaraClient("k", session=FakeSession(handler))
+    assert client.truncated is False
+    rows = client._get_all("http://x", {})
+    assert len(rows) == MAX_PAGES * 100 and client.truncated is True
+
+
+def test_not_truncated_when_all_fetched():
+    client = NaraClient("k", session=FakeSession(lambda u, p: ok([{"a": 1}], total=1)))
+    client._get_all("http://x", {})
+    assert client.truncated is False

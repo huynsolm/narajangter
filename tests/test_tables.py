@@ -43,3 +43,23 @@ def test_to_excel_sheets_and_formats():
     assert money.value == 46363636 and money.number_format == "#,##0"
     link = ws.cell(row=2, column=headers.index("상세보기") + 1)
     assert link.hyperlink.target == "https://www.g2b.go.kr/link"
+
+
+def test_delivery_table_and_latest_change_only():
+    from narajangter.tables import delivery_table, latest_change_only
+
+    rows = [
+        {"dlvrReqNo": "R1", "dlvrReqChgOrd": "00", "dlvrReqRcptDate": "2026-01-08", "dlvrReqNm": "책상",
+         "dlvrReqAmt": "30018190", "dlvrReqQty": "6316.357", "corpNm": "가업체"},
+        {"dlvrReqNo": "R1", "dlvrReqChgOrd": "01", "dlvrReqRcptDate": "2026-01-08", "dlvrReqNm": "책상",
+         "dlvrReqAmt": "31000000", "dlvrReqQty": "6400", "corpNm": "가업체"},
+        {"dlvrReqNo": "R2", "dlvrReqChgOrd": "00", "dlvrReqRcptDate": "2026-01-09", "dlvrReqNm": "의자",
+         "dlvrReqAmt": "1000", "dlvrReqQty": "1", "corpNm": "나업체"},
+    ]
+    df = delivery_table(rows)
+    assert list(df.columns)[:4] == ["납품요구접수일자", "납품요구번호", "변경차수", "납품요구건명"]
+    assert df.iloc[0]["납품요구번호"] == "R2"  # 최신 접수일이 위로
+    assert df["납품요구수량"].iloc[1] == 6316.357
+    latest = latest_change_only(df)
+    assert len(latest) == 2
+    assert latest["납품요구금액(원)"].sum() == 31001000  # R1은 01차 금액만

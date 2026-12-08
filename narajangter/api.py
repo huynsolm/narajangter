@@ -17,6 +17,8 @@ import requests
 
 USER_INFO_URL = "https://apis.data.go.kr/1230000/ao/UsrInfoService02/getDminsttInfo02"
 BID_BASE_URL = "https://apis.data.go.kr/1230000/ad/BidPublicInfoService02"
+# 나라장터쇼핑몰 품목정보 서비스 > 납품요구정보 현황 목록조회
+DELIVERY_URL = "https://apis.data.go.kr/1230000/at/ShoppingMallPrdctInfoService/getDlvrReqInfoList"
 
 # 업무구분 → '나라장터검색조건에 의한 입찰공고 조회' 오퍼레이션
 BID_OPERATIONS = {
@@ -27,6 +29,7 @@ BID_OPERATIONS = {
 }
 
 MAX_BID_DAYS = 7  # 입찰공고 API는 한 번에 최대 7일까지만 조회 가능 (2026.11.10 변경)
+MAX_DELIVERY_DAYS = 28  # 납품요구 API는 '최대 1개월' → 2월도 안전하도록 28일 단위
 PAGE_SIZE = 100
 MAX_PAGES = 50  # 한 번 요청에서 가져올 최대 페이지 (트래픽 보호용)
 
@@ -37,6 +40,7 @@ GATEWAY_ERRORS = {
     "LIMITED_NUMBER_OF_SERVICE_REQUESTS_PER_SECOND_EXCEEDS_ERROR": "짧은 시간에 요청이 너무 많았습니다. 잠시 후 다시 시도하세요.",
     "DEADLINE_HAS_EXPIRED_ERROR": "인증키 사용 기한이 만료되었습니다. 공공데이터포털에서 연장하세요.",
     "SERVICE_ACCESS_DENIED_ERROR": "이 API에 대한 접근 권한이 없습니다. 활용신청을 확인하세요.",
+    "NO_OPENAPI_SERVICE_ERROR": "요청한 API가 없거나 폐기되었습니다. 조달청이 API 주소를 바꿨을 수 있습니다.",
 }
 
 
@@ -100,6 +104,7 @@ class NaraClient:
             raise ApiError("인증키가 없습니다. 공공데이터포털에서 받은 인증키를 설정하세요.")
         self.session = session or requests.Session()
         self.timeout = timeout
+        self.truncated = False  # 페이지 상한(MAX_PAGES)에 걸려 일부만 가져왔으면 True
 
     # ---- 저수준 호출 -------------------------------------------------
     def _get(self, url: str, params: dict) -> Page:
@@ -127,6 +132,8 @@ class NaraClient:
             rows.extend(page.items)
             if not page.items or len(rows) >= page.total_count:
                 break
+        else:
+            self.truncated = True
         return rows
 
     # ---- 수요기관 정보 -------------------------------------------------
@@ -182,6 +189,58 @@ class NaraClient:
         return dedupe_bids(rows)
 
 
+    # ---- 납품요구(나라장터쇼핑몰) -------------------------------------------------
+    def search_delivery_requests(self, start: date, end: date, name_keyword: str = "",
+                                 dminstt_name: str = "", dminstt_code: str = "") -> list[dict]:
+        """납품요구접수일자 기간으로 납품요구를 가져와 납품요구건명으로 거른다.
+
+        API에 건명 검색 조건이 없어서, 받은 뒤 앱에서 건명을 걸러낸다.
+        기간은 한 번에 최대 1개월이라 28일씩 나눠 요청한다.
+        """
+        if start > end:
+            raise ApiError("시작일이 종료일보다 늦습니다.")
+        rows: list[dict] = []
+        for w_start, w_end in split_periods(start, end, MAX_DELIVERY_DAYS):
+            rows.extend(self._get_all(DELIVERY_URL, {
+                "inqryDiv": "1",  # 1: 납품요구접수일자 기준
+                "inqryBgnDate": w_start.strftime("%Y%m%d"),
+                "inqryEndDate": w_end.strftime("%Y%m%d"),
+                "dminsttNm": dminstt_name,
+                "dminsttCd": dminstt_code,
+            }))
+        rows = filter_by_name(rows, "dlvrReqNm", name_keyword)
+        return dedupe(rows, ("dlvrReqNo", "dlvrReqChgOrd"))
+
+
+def filter_by_name(rows: list[dict], field: str, keyword: str) -> list[dict]:
+    """field 값에 keyword의 모든 단어가 들어 있는 행만 남긴다 (띄어쓰기·대소문자 무시).
+
+    예) keyword "책상 의자" → 건명에 '책상'과 '의자'가 모두 있는 것.
+    """
+    words = [w.replace(" ", "").lower() for w in (keyword or "").split()]
+    if not words:
+        return rows
+    out = []
+    for r in rows:
+        name = str(r.get(field) or "").replace(" ", "").lower()
+        if all(w in name for w in words):
+            out.append(r)
+    return out
+
+
+def dedupe(rows: list[dict], keys: tuple[str, ...]) -> list[dict]:
+    """keys 값이 같은 행은 처음 것만 남긴다."""
+    seen = set()
+    out = []
+    for r in rows:
+        k = tuple(r.get(x) for x in keys)
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(r)
+    return out
+
+
 def split_periods(start: date, end: date, days: int) -> list[tuple[date, date]]:
     """[start, end] 기간을 최대 days일씩(양 끝 포함) 나눈다."""
     out = []
@@ -195,12 +254,4 @@ def split_periods(start: date, end: date, days: int) -> list[tuple[date, date]]:
 
 def dedupe_bids(rows: list[dict]) -> list[dict]:
     """같은 공고번호·차수는 한 번만 남긴다 (기간 경계에서 중복될 수 있음)."""
-    seen = set()
-    out = []
-    for r in rows:
-        key = (r.get("bidNtceNo"), r.get("bidNtceOrd"), r.get("_업무구분"))
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(r)
-    return out
+    return dedupe(rows, ("bidNtceNo", "bidNtceOrd", "_업무구분"))

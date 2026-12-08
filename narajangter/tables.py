@@ -55,7 +55,33 @@ BID_COLUMNS = {
     "bidNtceDtlUrl": "상세보기",
 }
 
-MONEY_COLUMNS = {"추정가격(원)", "배정예산(원)"}
+# 납품요구(나라장터쇼핑몰): 화면/엑셀에 보여줄 열
+DELIVERY_COLUMNS = {
+    "dlvrReqRcptDate": "납품요구접수일자",
+    "dlvrReqNo": "납품요구번호",
+    "dlvrReqChgOrd": "변경차수",
+    "dlvrReqNm": "납품요구건명",
+    "dminsttNm": "수요기관",
+    "dminsttRgnNm": "수요기관지역",
+    "dmndInsttDivNm": "수요기관구분",
+    "corpNm": "업체명",
+    "corpBizno": "업체사업자등록번호",
+    "corpEntrprsDivNm": "업체기업구분",
+    "rprsntPrdctClsfcNoNm": "대표품명",
+    "rprsntDtilPrdctClsfcNoNm": "대표세부품명",
+    "dlvrReqQty": "납품요구수량",
+    "dlvrReqAmt": "납품요구금액(원)",
+    "maxDlvrTmlmtDate": "최대납품기한",
+    "cntrctCnclsStleNm": "계약체결형태",
+    "masYn": "다수공급자계약",
+    "exclcProdctYn": "우수제품",
+    "fnlDlvrReqYn": "최종납품요구",
+    "cntrctNo": "계약번호",
+    "dminsttCd": "수요기관코드",
+}
+
+MONEY_COLUMNS = {"추정가격(원)", "배정예산(원)", "납품요구금액(원)"}
+NUMBER_COLUMNS = {"납품요구수량"}
 URL_COLUMNS = {"상세보기", "홈페이지"}
 
 
@@ -67,6 +93,8 @@ def to_table(rows: list[dict], columns: dict[str, str]) -> pd.DataFrame:
             df[field] = ""
     df = df[list(columns)].rename(columns=columns).fillna("")
     for col in MONEY_COLUMNS & set(df.columns):
+        df[col] = pd.to_numeric(df[col].astype(str).str.replace(",", ""), errors="coerce")
+    for col in NUMBER_COLUMNS & set(df.columns):
         df[col] = pd.to_numeric(df[col].astype(str).str.replace(",", ""), errors="coerce")
     return df
 
@@ -83,6 +111,22 @@ def bids_table(rows: list[dict]) -> pd.DataFrame:
     if not df.empty:
         df = df.sort_values("공고일시", ascending=False).reset_index(drop=True)
     return df
+
+
+def delivery_table(rows: list[dict]) -> pd.DataFrame:
+    df = to_table(rows, DELIVERY_COLUMNS)
+    if not df.empty:
+        df = df.sort_values(["납품요구접수일자", "납품요구번호", "변경차수"],
+                            ascending=[False, True, True]).reset_index(drop=True)
+    return df
+
+
+def latest_change_only(df: pd.DataFrame) -> pd.DataFrame:
+    """납품요구번호마다 가장 큰 변경차수 행만 남긴다 (금액 합계를 중복 없이 내기 위해)."""
+    if df.empty:
+        return df
+    return (df.sort_values("변경차수").drop_duplicates("납품요구번호", keep="last")
+            .sort_values("납품요구접수일자", ascending=False).reset_index(drop=True))
 
 
 def to_excel(sheets: dict[str, pd.DataFrame]) -> bytes:
