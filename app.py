@@ -38,7 +38,8 @@ def check_password() -> bool:
     st.title("🏛️ 나라장터 수요기관 조회")
     entered = st.text_input("접속 비밀번호", type="password")
     if entered:
-        if hmac.compare_digest(entered, password):
+        # bytes로 비교: str끼리 비교하면 한글 비밀번호에서 TypeError가 난다
+        if hmac.compare_digest(entered.encode("utf-8"), password.encode("utf-8")):
             st.session_state["authed"] = True
             st.rerun()
         st.error("비밀번호가 맞지 않습니다.")
