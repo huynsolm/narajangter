@@ -174,6 +174,7 @@ class NaraClient:
         self.unverified_changes = 0  # 기간 밖 변경차수를 확인하지 못한 납품요구 수
         self.budget = budget  # 있으면 실제 호출(재시도 포함)마다 1씩 쓰고, 다 쓰면 BudgetExhausted
         self.budget_exhausted = False  # 예산을 다 써서 일부만 가져왔으면 True
+        self.skipped_contacts: set[str] = set()  # 연락처 코드 재검색을 상한 때문에 시도하지 않은 수요기관코드
 
     # ---- 저수준 호출 -------------------------------------------------
     def _get(self, url: str, params: dict) -> Page:
@@ -287,8 +288,9 @@ class NaraClient:
 
         # 상위 기관의 사업자번호를 쓰는 기관(예: 경찰서 → 경찰청 번호)은 코드로 다시 찾는다.
         # 코드 검색은 1곳당 약 47회 호출이라 몇 곳만 한다.
-        missing = [code for code in pairs if code not in found][:fallback_limit]
-        for code in missing:
+        missing = [code for code in pairs if code not in found]
+        self.skipped_contacts = set(missing[fallback_limit:])  # 못 찾은 게 아니라 시도하지 않은 것
+        for code in missing[:fallback_limit]:
             info = next((i for i in self.search_institutions(code=code) if i.get("dminsttCd") == code), None)
             if info:
                 found[code] = info

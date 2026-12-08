@@ -116,8 +116,10 @@ def lookup_contacts(key: str, rows: list[dict]) -> tuple[dict[str, dict], str]:
                 "수요기관명을 넣거나 기간을 줄여 다시 조회하세요.")
     elif n:
         try:
-            found = NaraClient(key).institution_contacts(todo)
-            for code in {r["dminsttCd"] for r in todo}:
+            client = NaraClient(key)
+            found = client.institution_contacts(todo)
+            # 재검색 상한 때문에 시도하지 않은 기관은 '없음'으로 저장하지 않는다 → 다음 조회에서 다시 시도
+            for code in {r["dminsttCd"] for r in todo} - client.skipped_contacts:
                 store[code] = found.get(code, {})
         except ApiError as e:
             note = f"납품요구는 가져왔지만 수요기관 전화번호는 가져오지 못했습니다: {e}"

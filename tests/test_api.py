@@ -527,3 +527,13 @@ def test_normalize_period_handles_incomplete_range():
     assert normalize_period((a,)) == (a, a)  # 시작일만 고른 상태로 조회
     assert normalize_period(a) == (a, a)
     assert normalize_period(()) is None and normalize_period(None) is None  # 기간을 지운 상태
+
+
+def test_institution_contacts_marks_fallbacks_skipped_by_limit():
+    # 사업자번호로는 아무도 못 찾음 → 코드 재검색은 1곳만, 나머지 2곳은 '시도 안 함'
+    s = FakeSession(lambda url, p: ok([]))
+    client = NaraClient("k", session=s)
+    rows = [{"dminsttCd": c, "dminsttBizno": "1"} for c in ("A", "B", "C")]
+    found = client.institution_contacts(rows, fallback_limit=1)
+    assert found == {}
+    assert client.skipped_contacts == {"B", "C"}
