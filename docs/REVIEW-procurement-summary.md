@@ -2,7 +2,7 @@
 
 - 대상 커밋: `833c927` (브랜치 `claude/peaceful-dirac-b4kj8i`, `main` 대비 1커밋)
 - 확인 방법: `git diff main...claude/peaceful-dirac-b4kj8i`
-- 상태: 단위 테스트 52개 통과. 화면은 **가짜 데이터**로만 확인했다(Playwright). 실제 키로는 아직 확인하지 않았다.
+- 상태: 단위 테스트 53개 통과(검수 1차 반영 후). 화면은 **가짜 데이터**로만 확인했다(Playwright). 실제 키로는 아직 확인하지 않았다.
 
 ## 1. 사용자 요청
 
@@ -37,17 +37,26 @@
 ## 4. 스스로 본 위험 / 봐 줬으면 하는 곳
 
 - `procurement_detail`은 API 값(담당자명 등)을 `st.markdown`으로 출력한다. 값에 `*`, `_` 같은 마크다운 문자가 있으면 모양이 깨질 수 있다. 보안 문제는 아니다(Streamlit은 HTML을 실행하지 않음).
-- 행의 담당자 칸이 비어 있으면 `staff_store()`에서 다시 꺼낸다. 버튼으로 찾은 결과가 다음 rerun에서 보이게 하려는 것이다. 다만 `proc_rows`에 저장된 요약표 칸은 다시 조회하기 전까지 비어 있다. 화면 카드와 표·엑셀 사이에 이런 불일치가 있다.
+- ~~개별 담당자 조회 후 카드와 표·엑셀 불일치~~ → **검수 1차 반영**: 버튼으로 찾은 결과를 `fill_staff`로 `proc_rows`의 같은 기관 행에만 반영하고 다시 그린다(다른 기관 행의 담당자는 건드리지 않음).
 - `procurement_summary`의 `groupby(sort=False)`는 입력 순서를 그대로 쓴다. 입력은 `procurement_table`의 정렬(일자 내림차순 → 번호 → 차수)이다. 같은 번호·차수 안에서 수요기관·업체가 다른 행이 있으면 `first` 값만 남는다(실데이터에서는 보지 못함).
 - 담당자 조회가 실패하면(계약정보 API 미신청 등) 조달실적은 그대로 보여주고 경고만 추가한다. 오류 문구는 `ApiError` 메시지를 쓰므로 URL·키는 노출되지 않는다.
 - 소관구분(나라장터 화면)은 사용자정보 API 값이라 가져올 수 없다. 그래서 응답의 `dmndInsttDivNm`(수요기관구분)을 대신 보여준다.
+
+## 4-1. 검수 1차 반영 (Codex)
+
+| 지적 | 조치 |
+|---|---|
+| 중요: `_SUMMARY_FIRST`에 `담당자 확인 계약일`이 없어 요약·상세 카드에서 날짜가 빠짐 | 요약 열에 추가. 회귀 테스트: `test_procurement_summary_groups_items_per_request_and_detail`가 날짜 유지를 확인 |
+| 개별 담당자 조회 결과가 표·엑셀에 반영되지 않음 | `api.fill_staff` 추가. 찾은 기관의 행에만 붙이고 `st.rerun()`. 테스트 `test_fill_staff_only_touches_found_institutions` 추가 |
+
+화면 확인(가짜 데이터, Playwright): 담당자 찾기를 끄고 조회 → 행 클릭 → 버튼을 누르면 카드에 담당자와 확인 계약일이 나온다. 선택한 행도 유지된다. 엑셀 `조달실적(건별)` 시트에서 같은 기관 2건 모두 담당자·팩스·확인 계약일이 채워진 것을 확인했다.
 
 ## 5. 바뀐 파일
 
 | 파일 | 내용 |
 |---|---|
 | `narajangter/tables.py` | `PROCUREMENT_COLUMNS`에 담당자 5열 추가<br>`procurement_summary`, `procurement_items`, `ITEM_DETAIL_COLUMNS` 추가<br>`NUMBER_COLUMNS`에 "물품 수" 추가 |
-| `narajangter/api.py` | `add_staff`가 팩스(`_staffFax`)도 붙임 |
+| `narajangter/api.py` | `add_staff`가 팩스(`_staffFax`)도 붙임, `fill_staff` 추가 |
 | `app.py` | `procurement_tab`: 담당자 체크박스, 요약표 + 단일 행 선택, 엑셀 3시트<br>새 함수 `procurement_detail` |
 | `tests/test_tables.py` | 요약(대표품명·물품 수·금액·담당자·검색조건 합치기), 물품목록, 빈 입력 |
 | `tests/test_api.py` | `add_staff` 팩스 |
@@ -64,5 +73,5 @@
 
 ```bash
 pip install -r requirements-dev.txt
-python -m pytest -q        # 52 passed
+python -m pytest -q        # 53 passed
 ```

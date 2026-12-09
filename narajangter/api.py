@@ -517,6 +517,11 @@ def add_contacts(rows: list[dict], contacts: dict[str, dict]) -> list[dict]:
     return out
 
 
+def fill_staff(rows: list[dict], staff: dict[str, dict]) -> list[dict]:
+    """staff에 있는 수요기관의 행에만 담당자를 붙인다 (다른 기관 행은 그대로 둔다)."""
+    return [add_staff([r], staff)[0] if r.get("dminsttCd") in staff else r for r in rows]
+
+
 def _phone(value) -> str:
     """전화·팩스 번호. API가 '*'로 가려서 주는 건(실측)은 빈칸으로."""
     value = str(value or "").strip()

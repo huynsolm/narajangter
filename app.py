@@ -14,7 +14,7 @@ import streamlit as st
 
 from narajangter.api import (BID_OPERATIONS, CONTRACT_OPERATIONS, MAX_BID_DAYS, MAX_DELIVERY_DAYS, MAX_PAGES,
                              MAX_SPECIFIC_DAYS, PAGE_SIZE, ApiError, CallBudget, NaraClient, add_contacts, add_staff,
-                             clean_number, latest_order_rows, normalize_period, not_final_count, select_by_name,
+                             clean_number, fill_staff, latest_order_rows, normalize_period, not_final_count, select_by_name,
                              split_periods,
                              staff_summary, unique_institution_count, validate_procurement_input)
 from narajangter.tables import (bids_table, delivery_table, institutions_table, latest_change_only,
@@ -520,9 +520,12 @@ def procurement_detail(key: str, items: pd.DataFrame, row: pd.Series, money: dic
         if st.button(f"이 기관 담당자 찾기 (계약정보 API 최대 {calls}회)", key=f"proc_staff_{code}"):
             with st.spinner("최근 계약에서 담당자를 찾는 중…"):
                 found, note = lookup_staff(key, [{"dminsttCd": code}])
-                if note:
-                    st.warning(note)
-                staff = found.get(code) or staff
+            if note:
+                st.warning(note)
+            elif code in found:
+                # 목록·엑셀에도 반영 (같은 기관의 다른 건 포함)
+                st.session_state["proc_rows"] = fill_staff(st.session_state["proc_rows"], found)
+                st.rerun()
     pairs = [("기관명", row["수요기관"]), ("수요기관구분", row.get("수요기관구분", "")),
              ("담당부서명", staff.get("dept", "")), ("담당자성명", staff.get("name", "")),
              ("담당자전화번호", staff.get("tel", "")), ("담당자 FAX", staff.get("fax", ""))]

@@ -401,6 +401,14 @@ def test_staff_summary_and_add_staff():
     assert add_staff([{"dminsttCd": "1"}], {"1": {"fax": "055-1"}})[0]["_staffFax"] == "055-1"
 
 
+def test_fill_staff_only_touches_found_institutions():
+    from narajangter.api import fill_staff
+    rows = [{"dminsttCd": "1", "_staffNm": "기존"}, {"dminsttCd": "2"}, {"dminsttCd": "2", "x": 1}]
+    out = fill_staff(rows, {"2": {"dept": "재무과", "name": "박", "tel": "055", "fax": "056", "date": "2026-11-20"}})
+    assert out[0] == rows[0]  # 다른 기관의 기존 담당자는 지우지 않는다
+    assert [r["_staffNm"] for r in out[1:]] == ["박", "박"] and out[2]["x"] == 1 and out[1]["_staffDate"] == "2026-11-20"
+
+
 # ---- 업체·품목 조달실적 (특정품목조달내역) ----
 import threading
 
