@@ -3,11 +3,11 @@
 - 브랜치: `claude/peaceful-dirac-b4kj8i`
 - 리뷰 범위: `b0d38b9..HEAD` 중 `app.py`, `narajangter/`, `tests/`, `README.md`, `docs/`
 - **제외**: `.claude/skills/ui-ux-pro-max/` (외부 MIT 스킬을 복사한 것, 앱과 무관)
-- 실행: `pip install -r requirements-dev.txt && pytest -q` → 현재 **57 passed**
+- 실행: `pip install -r requirements-dev.txt && pytest -q` → 현재 **63 passed**
 - **업체·품목 조달실적 탭**: 설계·실측·1차 검수 반영은 `docs/PROPOSAL-corp-product-search.md` 0절
 - **업체·품목 건별 요약·수요기관정보·요청물품목록**: `docs/REVIEW-procurement-summary.md`
 - **업체·품목 대표 전화·팩스·총 수량**: `docs/REVIEW-procurement-contacts.md`
-- **업체 기준 3년 조회 (제안)**: `docs/PROPOSAL-3year-company-search.md`
+- **업체 기준 3년 조회**: `docs/PROPOSAL-3year-company-search.md` (0절이 최종 결정)
 
 ## 1. 기능 요약
 
@@ -18,7 +18,7 @@
 | 🏢 수요기관 찾기 | 기관명 일부/코드로 검색 → 주소·전화·팩스·홈페이지·기관유형 → 엑셀. 이름이 정확히 같은 기관이 맨 위. 행 선택 후 버튼 → 최근 8주 자체계약의 담당부서·담당자 표 | `app.py: institution_tab, institution_staff_section, fetch_staff`, `api.py: search_institutions, institution_staff, staff_summary`, `tables.py: institutions_table, staff_table` |
 | 📋 발주 조회 | 수요기관 + 기간 + 업무구분(물품/공사/용역/외자) → 입찰공고 목록, 담당자 연락처 요약 → 엑셀(3개 시트) | `app.py: bids_tab, contacts_table`, `api.py: search_bids` |
 | 📦 납품요구 검색 | 납품요구접수 기간(+수요기관)으로 받아 **납품요구건명을 앱에서 필터** → 수요기관 전화·팩스·주소 + 최근 계약 담당부서·담당자를 붙여 표·엑셀 | `app.py: delivery_tab, fetch_delivery_rows, lookup_contacts, lookup_staff`, `api.py: latest_staff, add_staff`, `api.py: fetch_delivery_requests, select_by_name, institution_contacts, add_contacts` |
-| 🔎 업체·품목 조달실적 | 업체사업자번호 또는 세부품명번호(8자리 품명번호도)로 특정품목조달내역 조회. 둘 다면 AND 기본/OR 옵션, 조회 기간 안 최신 차수 집계, 실제 호출 150회 상한. 결과는 번호·차수당 1행 요약(+최근 계약 담당자, 계약정보 API·최대 30곳), 행 클릭 시 요청물품목록 | `app.py: procurement_tab, procurement_detail, fetch_procurement, lookup_staff`, `api.py: search_procurement, CallBudget, latest_order_rows`, `tables.py: procurement_table, procurement_summary, procurement_items` |
+| 🔎 업체·품목 조달실적 | 업체사업자번호 또는 세부품명번호(8자리 품명번호도)로 특정품목조달내역 조회. 둘 다면 AND 기본/OR 옵션, 조회 기간 안 최신 차수 집계, 실제 호출 150회 상한(조회·이어 받기 1번마다, 대표번호용 조회 포함), **업체 기준은 3년**(규모 확인 → 이어 받기, 구간 저장, 인증키별 하루 950회 추정 카운터). 결과는 번호·차수당 1행 요약(+최근 계약 담당자, 계약정보 API·최대 30곳), 행 클릭 시 요청물품목록 | `app.py: procurement_tab, run_procurement, attach_stored, procurement_detail, lookup_staff`, `api.py: procurement_windows, run_windows, Window, CallBudget, DailyCounter, latest_order_rows`, `tables.py: procurement_table, procurement_summary, procurement_items` |
 | 공통 | secrets/환경변수로 인증키 주입(없으면 사이드바 입력), 선택적 접속 비밀번호, 결과 1시간 캐시, 결과 잘림 경고 | `app.py: setting, check_password, get_service_key, fetch_*` |
 
 커밋 흐름: `b0d38b9` 앱 → `fcc0ee4` 외부 스킬(제외) → `a40a950` 검수 문서·한글 비밀번호 수정 → `d02d13e` 납품요구 탭·잘림 경고
@@ -37,7 +37,7 @@
 
 | 항목 | 결과 |
 |---|---|
-| 단위 테스트 | ✅ 57개(업체·품목 조회: 건별 요약·물품목록, 입력 검사, AND/OR, 와일드카드 실패, 차수 집계, 호출 상한 포함). 응답 파싱(정상/게이트웨이 JSON·XML/`nkoneps` 래퍼), 페이지 넘김·잘림 플래그, 기간 분할(7일·28일·1년), 중복 제거, 건명 필터, 연락처 연결(정확한 코드만, 코드 재검색 폴백), 오류 메시지 인증키 가림, 엑셀 서식 |
+| 단위 테스트 | ✅ 63개(업체·품목 조회: 건별 요약·물품목록, 입력 검사, AND/OR, 와일드카드 실패, 차수 집계, 호출 상한 포함). 응답 파싱(정상/게이트웨이 JSON·XML/`nkoneps` 래퍼), 페이지 넘김·잘림 플래그, 기간 분할(7일·28일·1년), 중복 제거, 건명 필터, 연락처 연결(정확한 코드만, 코드 재검색 폴백), 오류 메시지 인증키 가림, 엑셀 서식 |
 | 실제 API (유효 키, 2026-12-08) | ✅ 수요기관: "부산광역시" → 2,024곳, 본청(6260000, 051-888-2231) 1순위 |
 | | ✅ 납품요구: "책상" + 부산광역시, 7일 → 19행 / 30일 → 55건, 수요기관 13곳 중 13곳 전화 연결 |
 | | ✅ 계약정보(담당자): 부산광역시 서구 보건소 → 보건행정과 김선미 051-240-4855 / 납품요구 "책상"+부산 30일 → 40곳 중 30곳 조회, 15곳 담당자 연결 |

@@ -441,7 +441,7 @@ def test_procurement_bizno_only_uses_wildcard_and_28_day_windows():
     for _, p in s.calls:
         assert p["inqryPrdctDiv"] == "1" and p["prdctClsfcNoNm"] == "%" and p["bizRegNo"] == "1234567890"
         assert "dtilPrdctClsfcNo" not in p
-    assert [(p["inqryBgnDate"], p["inqryEndDate"]) for _, p in s.calls] == [("20261101", "20261128"),
+    assert sorted((p["inqryBgnDate"], p["inqryEndDate"]) for _, p in s.calls) == [("20261101", "20261128"),
                                                                            ("20261129", "20261207")]
 
 
@@ -496,7 +496,7 @@ def test_procurement_budget_counts_pages_of_later_windows():
     def handler(url, p):
         if p["inqryBgnDate"] == "20261101":
             return ok([prow("X", "00", "1")])
-        return ok([prow(f"{p['inqryBgnDate']}-{p['pageNo']}-{i}", "00", "1") for i in range(100)], total=10_000)
+        return ok([prow(f"{p['inqryBgnDate']}-{p['pageNo']}-{i}", "00", "1") for i in range(100)], total=4_000)
 
     s = FakeSession(handler)
     budget = CallBudget(10)
@@ -588,3 +588,104 @@ def test_institution_biznos_failure_is_not_recorded_as_missing_and_respects_budg
     out = client.institution_biznos({"Z1": "20261207", "Z2": "20261207"})
     assert len(s.calls) == 1 and budget.used == 1 and len(out) == 1
     assert client.budget_exhausted and len(client.failed_biznos) == 1
+
+
+# ---- 업체 기준 3년 조회: 구간 단위 규모 확인·이어 받기 ----
+def _paged_handler(totals: dict[str, int], calls_by_window: dict | None = None):
+    """구간 시작일 → 전체 건수. 페이지마다 고유한 물품 행을 돌려준다."""
+    def handler(url, p):
+        total = totals.get(p["inqryBgnDate"], 0)
+        page, size = int(p["pageNo"]), int(p["numOfRows"])
+        n = max(min(size, total - (page - 1) * size), 0)
+        items = [prow(f"{p['inqryBgnDate']}-{p['inqryEndDate']}-{page}-{i}", "00", "1") for i in range(n)]
+        return ok(items, total=total)
+    return handler
+
+
+def test_probe_then_continue_resumes_without_refetching_pages():
+    from narajangter.api import CallBudget, collect_rows, estimate_calls
+    s = FakeSession(_paged_handler({"20260101": 250, "20260129": 50}))
+    client = NaraClient("k", session=s, budget=CallBudget(100))
+    windows = client.procurement_windows(date(2026, 1, 1), date(2026, 2, 25), bizno="1234567890")
+    assert len(windows) == 2
+    client.run_windows(windows, full=False)  # 규모 확인: 구간마다 첫 페이지만
+    assert len(s.calls) == 2 and estimate_calls(windows) == 2  # Σ max(ceil(total/100) − 받은 페이지, 0) = 2 + 0
+    assert len(collect_rows(windows)) == 150  # 첫 페이지 데이터는 버리지 않는다
+    client.run_windows(windows, full=True)
+    assert len(s.calls) == 4 and estimate_calls(windows) == 0
+    assert [p["pageNo"] for _, p in s.calls[2:]] == [2, 3]  # 1페이지는 다시 부르지 않는다
+    assert len(collect_rows(windows)) == 300
+    client.run_windows(windows, full=True)  # 다 받은 뒤 다시 실행해도 호출 없음
+    assert len(s.calls) == 4
+
+
+def test_budget_stops_mid_window_and_next_run_continues_from_next_page():
+    from narajangter.api import CallBudget, collect_rows
+    s = FakeSession(_paged_handler({"20260101": 500}))
+    windows = NaraClient("k").procurement_windows(date(2026, 1, 1), date(2026, 1, 28), bizno="1234567890")
+    first = NaraClient("k", session=s, budget=CallBudget(2))
+    first.run_windows(windows, full=True)
+    assert first.budget_exhausted and len(collect_rows(windows)) == 200 and not windows[0].done
+    second = NaraClient("k", session=s, budget=CallBudget(10))
+    second.run_windows(windows, full=True)
+    assert [p["pageNo"] for _, p in s.calls] == [1, 2, 3, 4, 5]
+    assert windows[0].done and len(collect_rows(windows)) == 500
+
+
+def test_big_window_is_split_without_double_counting():
+    from narajangter.api import collect_rows, estimate_calls, leaf_windows
+    # 28일 구간이 5,001건 → 14일 2개로 나눔. 첫 14일도 5,001건 → 7일 2개로 더 나눔
+    totals_by_range = {("20260101", "20260128"): 5_001, ("20260101", "20260114"): 5_001,
+                       ("20260115", "20260128"): 300, ("20260101", "20260107"): 100, ("20260108", "20260114"): 200}
+
+    def handler(url, p):
+        total = totals_by_range[(p["inqryBgnDate"], p["inqryEndDate"])]
+        page = int(p["pageNo"])
+        n = max(min(100, total - (page - 1) * 100), 0)
+        return ok([prow(f"{p['inqryBgnDate']}-{p['inqryEndDate']}-{page}-{i}", "00", "1") for i in range(n)], total=total)
+
+    s = FakeSession(handler)
+    client = NaraClient("k", session=s)
+    windows = client.procurement_windows(date(2026, 1, 1), date(2026, 1, 28), bizno="1234567890")
+    client.run_windows(windows, full=False)
+    leaves = leaf_windows(windows)
+    assert [(w.start.day, w.end.day) for w in sorted(leaves, key=lambda w: w.start)] == [(1, 7), (8, 14), (15, 28)]
+    assert estimate_calls(windows) == 0 + 1 + 2  # 7일(100건)은 끝, 8~14일 200건 1쪽 더, 15~28일 300건 2쪽 더
+    client.run_windows(windows, full=True)
+    rows = collect_rows(windows)
+    assert len(rows) == 600 and not any(r["cntrctDlvrReqNo"].startswith("20260101-20260128") for r in rows)
+    assert not any(r["cntrctDlvrReqNo"].startswith("20260101-20260114") for r in rows)  # 부모 첫 페이지는 버림
+
+
+def test_seven_day_window_over_page_cap_is_truncated_not_split(monkeypatch):
+    from narajangter.api import leaf_windows
+    monkeypatch.setattr("narajangter.api.MAX_PAGES", 2)
+    s = FakeSession(_paged_handler({"20260101": 900}))
+    client = NaraClient("k", session=s)
+    windows = client.procurement_windows(date(2026, 1, 1), date(2026, 1, 7), bizno="1234567890")
+    client.run_windows(windows, full=True)
+    assert len(s.calls) == 2 and client.truncated and leaf_windows(windows)[0].truncated
+
+
+def test_stop_callback_halts_before_next_page():
+    s = FakeSession(_paged_handler({"20260101": 500}))
+    client = NaraClient("k", session=s)
+    windows = client.procurement_windows(date(2026, 1, 1), date(2026, 1, 28), bizno="1234567890")
+    client.run_windows(windows, full=True, stop=lambda: len(windows[0].rows) >= 200)
+    assert len(s.calls) == 2 and not windows[0].done
+
+
+def test_daily_counter_is_checked_on_every_call_and_rolls_over(monkeypatch):
+    from narajangter import api
+    from narajangter.api import CallBudget, DailyCounter
+    day = [date(2026, 12, 9)]
+    monkeypatch.setattr(api, "_today_kst", lambda: day[0])
+    daily = DailyCounter(3)
+    s = FakeSession(_paged_handler({"20260101": 1_000}))
+    client = NaraClient("k", session=s, budget=CallBudget(150, parent=daily))
+    windows = client.procurement_windows(date(2026, 1, 1), date(2026, 1, 28), bizno="1234567890")
+    client.run_windows(windows, full=True)  # 실행 중에도 호출마다 하루 한도를 검사
+    assert len(s.calls) == 3 and daily.used == 3 and client.budget_exhausted
+    assert "오늘 하루" in client.budget.exhausted_by and client.budget.remaining == 0
+    day[0] = date(2026, 12, 10)  # 날짜가 바뀌면 0부터
+    assert daily.remaining == 3 and daily.take() and daily.used == 1

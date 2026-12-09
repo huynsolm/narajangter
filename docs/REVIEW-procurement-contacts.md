@@ -116,3 +116,9 @@
 pip install -r requirements-dev.txt
 python -m pytest -q        # 57 passed
 ```
+
+## 4-2. 검수 2차 반영 (Codex)
+
+| 지적 | 조치 |
+|---|---|
+| 사소: 개별 조회 뒤 엑셀 `API 호출 수`가 갱신되지 않음(`proc_cond`에 고정) | `proc_calls_total`을 조회, 이어 받기, 개별 조회마다 누적하고, 엑셀을 만들 때 그 값을 넣는다(`app.procurement_excel`). 개별 조회는 `proc_ver`를 올려 엑셀을 다시 만들게 한다. 3년 조회 작업과 함께 반영했다(`docs/PROPOSAL-3year-company-search.md` 0절). |

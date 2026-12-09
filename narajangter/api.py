@@ -13,9 +13,10 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from urllib.parse import unquote
+from zoneinfo import ZoneInfo
 
 import requests
 
@@ -44,6 +45,7 @@ BID_OPERATIONS = {
 
 MAX_BID_DAYS = 7  # 입찰공고 API는 한 번에 최대 7일까지만 조회 가능 (2026.11.10 변경)
 MAX_CONTRACT_DAYS = 7  # 계약정보 API도 최대 7일 (2026.11.10 변경, 실측: 8일이면 결과코드 07)
+MIN_SPLIT_DAYS = 7  # 큰 구간(5,000건 초과)은 14일 → 7일로 더 나눈다
 MAX_SPECIFIC_DAYS = 28  # 명세는 12개월이지만 업체 전체('%') 검색이 느려(실측: 6개월 44초, 12개월 시간 초과) 28일씩
 MAX_DELIVERY_DAYS = 28  # 납품요구 API는 '최대 1개월' → 2월도 안전하도록 28일 단위
 PAGE_SIZE = 100
@@ -82,19 +84,116 @@ class BudgetExhausted(ApiError):
 
 
 class CallBudget:
-    """한 번의 조회가 쓸 수 있는 실제 HTTP 호출 수 상한. 재시도·페이지 넘김·병렬 요청이 모두 같은 예산을 쓴다."""
+    """실제 HTTP 호출 수 상한. 재시도·페이지 넘김·병렬 요청이 모두 같은 예산을 쓴다.
 
-    def __init__(self, limit: int):
+    parent가 있으면 parent(예: 하루 카운터)에도 함께 1씩 쓰고, 둘 중 하나라도 다 쓰면 호출하지 않는다.
+    """
+
+    def __init__(self, limit: int, parent: "CallBudget | None" = None, name: str = "이번 조회"):
         self.limit = limit
         self.used = 0
+        self.parent = parent
+        self.name = name
+        self.exhausted_by = ""  # 마지막으로 막힌 상한의 이름
         self._lock = threading.Lock()
+
+    @property
+    def remaining(self) -> int:
+        own = max(self.limit - self.used, 0)
+        return min(own, self.parent.remaining) if self.parent else own
 
     def take(self) -> bool:
         with self._lock:
             if self.used >= self.limit:
+                self.exhausted_by = f"{self.name} {self.limit:,}회"
+                return False
+            if self.parent and not self.parent.take():
+                self.exhausted_by = self.parent.exhausted_by
                 return False
             self.used += 1
             return True
+
+
+class DailyCounter(CallBudget):
+    """인증키별·한국 날짜별 호출 수 추정치. 날짜가 바뀌면 0부터. 앱 메모리에만 있다(재시작하면 0)."""
+
+    def __init__(self, limit: int, name: str = "오늘 하루(추정)"):
+        super().__init__(limit, name=name)
+        self.day = _today_kst()
+
+    def _roll(self) -> None:
+        today = _today_kst()
+        if today != self.day:
+            self.day, self.used = today, 0
+
+    @property
+    def remaining(self) -> int:
+        with self._lock:
+            self._roll()
+        return max(self.limit - self.used, 0)
+
+    def take(self) -> bool:
+        with self._lock:
+            self._roll()
+            if self.used >= self.limit:
+                self.exhausted_by = f"{self.name} {self.limit:,}회"
+                return False
+            self.used += 1
+            return True
+
+
+def _today_kst() -> date:
+    return datetime.now(ZoneInfo("Asia/Seoul")).date()
+
+
+@dataclass(eq=False)
+class Window:
+    """업체·품목 조회의 한 기간 구간. 받은 페이지·다음 페이지·완료 상태를 담아 이어 받을 수 있다.
+
+    첫 페이지의 전체 건수가 페이지 상한(MAX_PAGES × PAGE_SIZE)을 넘으면 더 짧은 자식 구간으로 나누고,
+    부모가 받은 첫 페이지는 버린다(자식과 중복 집계 방지).
+    """
+    label: str
+    params: dict
+    start: date
+    end: date
+    total: int | None = None
+    next_page: int = 1
+    rows: list = field(default_factory=list)
+    done: bool = False
+    truncated: bool = False
+    children: list | None = None
+    fetched_at: float = 0.0  # 마지막으로 받은 시각 (time.time())
+    lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def key(self) -> tuple:
+        return (self.label, tuple(sorted(self.params.items())), self.start, self.end)
+
+    def remaining_calls(self) -> int:
+        """이 구간을 끝내는 데 더 필요한 호출 수(재시도·재분할 제외 추정)."""
+        if self.done or self.children is not None:
+            return 0
+        if self.total is None:
+            return 1
+        pages = min(-(-self.total // PAGE_SIZE), MAX_PAGES)
+        return max(pages - (self.next_page - 1), 0)
+
+
+def leaf_windows(windows: list[Window]) -> list[Window]:
+    """나뉜 구간은 자식으로 바꿔 실제로 데이터를 담는 구간만."""
+    out: list[Window] = []
+    for w in windows:
+        out.extend(leaf_windows(w.children) if w.children is not None else [w])
+    return out
+
+
+def estimate_calls(windows: list[Window]) -> int:
+    """남은 호출 수 추정: Σ max(ceil(total/100) − 받은 페이지, 0). 재시도·재분할은 따로 생길 수 있다."""
+    return sum(w.remaining_calls() for w in leaf_windows(windows))
+
+
+def collect_rows(windows: list[Window]) -> list[dict]:
+    return merge_by_key([r for w in leaf_windows(windows) for r in w.rows], SPECIFIC_KEYS)
 
 
 WILDCARD_FAILED = ("업체 전체 품목 조회를 사용할 수 없습니다. 품목번호(세부품명번호)를 함께 입력하세요.")
@@ -182,7 +281,7 @@ class NaraClient:
         last_exc: Exception | None = None
         for attempt in range(3):
             if self.budget and not self.budget.take():
-                raise BudgetExhausted(f"이번 조회에 허용된 호출 수({self.budget.limit}회)를 다 썼습니다.")
+                raise BudgetExhausted(f"호출 상한({self.budget.exhausted_by})에 도달했습니다.")
             try:
                 r = self.session.get(url, params=query, timeout=self.timeout)
             except requests.RequestException as e:  # 네트워크 일시 오류 → 재시도
@@ -372,15 +471,14 @@ class NaraClient:
             return dict(pool.map(one, codes))
 
     # ---- 업체·품목 조달실적 (특정품목조달내역) -------------------------------------------------
-    def search_procurement(self, start: date, end: date, bizno: str = "", item_no: str = "",
-                           mode: str = "and", dminstt_name: str = "") -> list[dict]:
-        """업체사업자번호와/또는 품목번호로 조달실적(계약·납품요구의 물품 행, 변경차수 포함)을 가져온다.
+    def procurement_windows(self, start: date, end: date, bizno: str = "", item_no: str = "",
+                            mode: str = "and", dminstt_name: str = "") -> list[Window]:
+        """업체사업자번호와/또는 품목번호 조회를 28일 구간(Window) 목록으로 만든다 (호출 없음).
 
         - 하나만 넣으면 그 조건으로 조회. 둘 다 넣으면 mode="and"(그 업체의 그 품목, API에 함께 전달)
           또는 mode="or"(업체 전체 실적 + 품목 전체 실적의 합집합).
         - 업체만으로 조회할 때는 품명 '%'(와일드카드)를 쓴다. 명세에 없는 동작(실측)이라
           실패하면 다른 방법으로 자동 대체하지 않고 WILDCARD_FAILED를 안내한다.
-        - 행마다 _검색조건(업체/품목/업체·품목)을 붙이고 (번호, 차수, 물품순번)으로 합친다.
         """
         if start > end:
             raise ApiError("시작일이 종료일보다 늦습니다.")
@@ -397,24 +495,74 @@ class NaraClient:
                 queries.append(("업체", {**wildcard, "bizRegNo": bizno}))
             if item_no:
                 queries.append(("품목", item))
-        tasks = [(label, {**base, **params, "inqryBgnDate": f"{a:%Y%m%d}", "inqryEndDate": f"{b:%Y%m%d}"})
-                 for label, params in queries for a, b in split_periods(start, end, MAX_SPECIFIC_DAYS)]
+        return [Window(label, {**base, **params}, a, b)
+                for label, params in queries for a, b in split_periods(start, end, MAX_SPECIFIC_DAYS)]
 
-        def run(task: tuple[str, dict]) -> list[dict]:
-            label, params = task
-            try:
-                rows = self._get_all(SPECIFIC_URL, params)
-            except ApiError as e:
-                if params.get("prdctClsfcNoNm") == "%" and not isinstance(e, BudgetExhausted):
-                    raise ApiError(f"{WILDCARD_FAILED} ({e})") from e
-                raise
-            return [{**r, "_검색조건": label} for r in rows]
+    def advance_window(self, w: Window, max_pages: int | None = None, stop=None) -> None:
+        """구간 w를 다음 페이지부터 이어 받는다 (max_pages개까지, 끝나거나 예산·stop()이면 멈춤)."""
+        with w.lock:
+            params = {**w.params, "inqryBgnDate": f"{w.start:%Y%m%d}", "inqryEndDate": f"{w.end:%Y%m%d}"}
+            fetched = 0
+            while not w.done and w.children is None:
+                if (max_pages is not None and fetched >= max_pages) or (stop and stop()):
+                    return
+                if w.next_page > MAX_PAGES:
+                    w.truncated = w.done = True
+                    self.truncated = True
+                    return
+                try:
+                    page = self._get(SPECIFIC_URL, {**params, "pageNo": w.next_page, "numOfRows": PAGE_SIZE})
+                except BudgetExhausted:  # 예산을 다 쓰면 받은 데까지 둔다 (다음에 이어 받기)
+                    self.budget_exhausted = True
+                    return
+                except ApiError as e:
+                    if params.get("prdctClsfcNoNm") == "%":
+                        raise ApiError(f"{WILDCARD_FAILED} ({e})") from e
+                    raise
+                fetched += 1
+                w.fetched_at = time.time()
+                if w.next_page == 1:
+                    w.total = page.total_count
+                    span = (w.end - w.start).days + 1
+                    if w.total > MAX_PAGES * PAGE_SIZE and span > MIN_SPLIT_DAYS:
+                        size = 14 if span > 14 else MIN_SPLIT_DAYS
+                        w.children = [Window(w.label, w.params, a, b) for a, b in split_periods(w.start, w.end, size)]
+                        return
+                w.rows.extend({**r, "_검색조건": w.label} for r in page.items)
+                w.next_page += 1
+                if not page.items or len(w.rows) >= (w.total or 0):
+                    w.done = True
 
-        found = run(tasks[0])  # 먼저 1번: 인증키 오류 등이면 여기서 멈춰 호출을 아낀다
-        with ThreadPoolExecutor(max_workers=PARALLEL_REQUESTS) as pool:
-            for rows in pool.map(run, tasks[1:]):
-                found.extend(rows)
-        return merge_by_key(found, SPECIFIC_KEYS)
+    def run_windows(self, windows: list[Window], full: bool = True, stop=None) -> None:
+        """full=False: 아직 건수를 모르는 구간의 첫 페이지만(규모 확인). full=True: 끝까지 이어 받기.
+        최근 구간부터 하고, 맨 앞 1개는 먼저 혼자 받는다(인증키 오류 등이면 여기서 멈춰 호출을 아낀다)."""
+        def needs(w: Window) -> bool:
+            return w.children is None and (not w.done if full else w.total is None)
+
+        def step(w: Window) -> None:
+            self.advance_window(w, None if full else 1, stop)
+
+        todo = sorted((w for w in leaf_windows(windows) if needs(w)), key=lambda w: w.start, reverse=True)
+        first = True
+        while todo:
+            if first:
+                step(todo[0])
+                rest, first = todo[1:], False
+            else:
+                rest = todo
+            with ThreadPoolExecutor(max_workers=PARALLEL_REQUESTS) as pool:
+                list(pool.map(step, rest))
+            # 첫 페이지에서 나뉜 구간의 자식들
+            todo = sorted((c for w in todo if w.children for c in leaf_windows(w.children) if needs(c)),
+                          key=lambda w: w.start, reverse=True)
+
+    def search_procurement(self, start: date, end: date, bizno: str = "", item_no: str = "",
+                           mode: str = "and", dminstt_name: str = "") -> list[dict]:
+        """조달실적(계약·납품요구의 물품 행, 변경차수 포함)을 한 번에 끝까지 가져온다.
+        행마다 _검색조건(업체/품목/업체·품목)을 붙이고 (번호, 차수, 물품순번)으로 합친다."""
+        windows = self.procurement_windows(start, end, bizno, item_no, mode, dminstt_name)
+        self.run_windows(windows, full=True)
+        return collect_rows(windows)
 
     # ---- 납품요구(나라장터쇼핑몰) -------------------------------------------------
     def fetch_delivery_requests(self, start: date, end: date, dminstt_name: str = "", dminstt_code: str = "",
