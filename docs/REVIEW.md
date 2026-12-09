@@ -3,7 +3,7 @@
 - 브랜치: `claude/peaceful-dirac-b4kj8i`
 - 리뷰 범위: `b0d38b9..HEAD` 중 `app.py`, `narajangter/`, `tests/`, `README.md`, `docs/`
 - **제외**: `.claude/skills/ui-ux-pro-max/` (외부 MIT 스킬을 복사한 것, 앱과 무관)
-- 실행: `pip install -r requirements-dev.txt && pytest -q` → 현재 **49 passed**
+- 실행: `pip install -r requirements-dev.txt && pytest -q` → 현재 **52 passed**
 - **업체·품목 조달실적 탭**: 설계·실측·1차 검수 반영은 `docs/PROPOSAL-corp-product-search.md` 0절
 - **업체·품목 건별 요약·수요기관정보·요청물품목록**: `docs/REVIEW-procurement-summary.md`
 
