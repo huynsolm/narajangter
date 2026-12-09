@@ -689,3 +689,36 @@ def test_daily_counter_is_checked_on_every_call_and_rolls_over(monkeypatch):
     assert "오늘 하루" in client.budget.exhausted_by and client.budget.remaining == 0
     day[0] = date(2026, 12, 10)  # 날짜가 바뀌면 0부터
     assert daily.remaining == 3 and daily.take() and daily.used == 1
+
+
+def test_key_id_is_same_for_encoding_and_decoding_key_and_hides_key():
+    from narajangter.api import key_id
+    decoded = "abc+def/ghi=="
+    encoded = "abc%2Bdef%2Fghi%3D%3D"
+    assert key_id(decoded) == key_id(encoded) == key_id(f"  {decoded} ")
+    assert key_id(decoded) != key_id("other") and decoded not in key_id(decoded) and len(key_id(decoded)) == 16
+
+
+def test_row_quota_is_never_exceeded_in_parallel():
+    from narajangter.api import RowQuota, leaf_windows
+    totals = {}
+    windows = NaraClient("k").procurement_windows(date(2024, 1, 1), date(2026, 12, 8), bizno="1234567890")
+    for w in windows:
+        totals[f"{w.start:%Y%m%d}"] = 1_000
+    s = FakeSession(_paged_handler(totals))
+    quota = RowQuota(2_550)
+    client = NaraClient("k", session=s)
+    client.run_windows(windows, full=True, quota=quota)
+    stored = sum(len(w.rows) for w in leaf_windows(windows))
+    assert stored <= 2_550 and quota.hit and quota.used == stored
+
+
+def test_row_quota_drops_page_bigger_than_reserved_and_resumes_from_it():
+    from narajangter.api import RowQuota
+    s = FakeSession(_paged_handler({"20260101": 300}))
+    windows = NaraClient("k").procurement_windows(date(2026, 1, 1), date(2026, 1, 28), bizno="1234567890")
+    client = NaraClient("k", session=s)
+    client.run_windows(windows, full=True, quota=RowQuota(150))
+    assert len(windows[0].rows) == 100 and windows[0].next_page == 2  # 2쪽은 예약(100)이 안 돼 받지 않음
+    client.run_windows(windows, full=True, quota=RowQuota(1_000, used=100))
+    assert len(windows[0].rows) == 300 and windows[0].done

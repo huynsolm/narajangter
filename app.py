@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import hmac
 import os
 import time
@@ -14,7 +13,7 @@ from datetime import date, timedelta
 import pandas as pd
 import streamlit as st
 
-from narajangter.api import (BID_OPERATIONS, DailyCounter, Window, collect_rows, estimate_calls, leaf_windows, CONTRACT_OPERATIONS, MAX_BID_DAYS, MAX_DELIVERY_DAYS, MAX_PAGES,
+from narajangter.api import (BID_OPERATIONS, DailyCounter, RowQuota, key_id, Window, collect_rows, estimate_calls, leaf_windows, CONTRACT_OPERATIONS, MAX_BID_DAYS, MAX_DELIVERY_DAYS, MAX_PAGES,
                              PAGE_SIZE, ApiError, CallBudget, NaraClient, add_contacts, add_staff,
                              bizno_targets, clean_number, fill_contacts, fill_staff, latest_order_rows, normalize_period, not_final_count, select_by_name,
                              split_periods,
@@ -222,11 +221,6 @@ def enrich_procurement(key: str, rows: list[dict], budget: CallBudget) -> tuple[
 def procurement_budget(key: str) -> CallBudget:
     """마지막 조회(또는 이어 받기)에 남은 쇼핑몰 API 호출 예산. 하루 추정 한도도 함께 지킨다."""
     return CallBudget(max(MAX_PROCUREMENT_CALLS - st.session_state.get("proc_used", 0), 0), parent=daily_counter(key))
-
-
-def key_id(key: str) -> str:
-    """인증키를 구분하는 짧은 해시 (인증키 원문은 저장·표시하지 않는다)."""
-    return hashlib.sha256(key.strip().encode()).hexdigest()[:16]
 
 
 @st.cache_resource
@@ -549,7 +543,7 @@ def procurement_tab(key: str) -> None:
             try:
                 windows = attach_stored(key, NaraClient(key).procurement_windows(
                     start, end, bizno=bizno, item_no=item_no, mode=mode, dminstt_name=name.strip()), refresh)
-                st.session_state.update(proc_windows=windows, proc_with_staff=with_staff, proc_calls_total=0,
+                st.session_state.update(proc_windows=windows, proc_key=key_id(key), proc_with_staff=with_staff, proc_calls_total=0,
                                         proc_detail_notes={}, proc_excel={}, proc_cond={
                                             "업체사업자등록번호": bizno, "세부품명번호": item_no,
                                             "둘 다 입력 시": mode_label if (bizno and item_no) else "",
@@ -558,6 +552,11 @@ def procurement_tab(key: str) -> None:
             except ApiError as e:
                 st.error(str(e))
 
+    if st.session_state.get("proc_key") not in (None, key_id(key)):
+        # 인증키가 바뀌면 이전 키로 받은 결과·구간·이어 받기 상태를 지운다 (다른 키의 저장소를 갱신하지 않도록)
+        for k in [k for k in st.session_state if str(k).startswith("proc_") and k not in PROC_FORM_KEYS]:
+            del st.session_state[k]
+        st.info("인증키가 바뀌어 이전 조회 결과를 지웠습니다. 다시 조회하세요.")
     daily = daily_counter(key)
     rows: list[dict] | None = st.session_state.get("proc_rows")
     if rows is None:
@@ -604,6 +603,9 @@ def procurement_tab(key: str) -> None:
     procurement_excel(summary, items, only_latest)
 
 
+PROC_FORM_KEYS = {"proc_period", "proc_quick", "proc_name", "proc_staff", "proc_refresh", "proc_latest"}  # 입력값은 유지
+
+
 def daily_caption(daily: DailyCounter) -> str:
     return (f"오늘(한국 시간) 이 인증키로 이 앱에서 쓴 쇼핑몰 API: 약 {daily.used:,}회 / {daily.limit:,}회 "
             "(추정 — 앱이 다시 시작되면 0부터 세고, 다른 곳에서 같은 키로 쓴 호출은 모릅니다)")
@@ -615,21 +617,22 @@ def run_procurement(key: str, first: bool) -> None:
     budget = CallBudget(MAX_PROCUREMENT_CALLS, parent=daily_counter(key))
     client = NaraClient(key, budget=budget)
 
-    def too_many_rows() -> bool:
-        return sum(len(w.rows) for w in leaf_windows(windows)) >= MAX_PROCUREMENT_ROWS
+    if st.session_state.get("proc_key") != key_id(key):  # 다른 인증키의 구간을 갱신하지 않는다
+        raise ApiError("인증키가 바뀌었습니다. 다시 조회하세요.")
+    quota = RowQuota(MAX_PROCUREMENT_ROWS, used=sum(len(w.rows) for w in leaf_windows(windows)))
 
     n = len(leaf_windows(windows))
     with st.spinner(f"조달실적을 가져오는 중… ({n}구간, 최대 {MAX_PROCUREMENT_CALLS}회 호출)"):
         if first:
-            client.run_windows(windows, full=False, stop=too_many_rows)  # 규모 확인: 구간마다 첫 페이지
+            client.run_windows(windows, full=False, quota=quota)  # 규모 확인: 구간마다 첫 페이지
             if estimate_calls(windows) <= budget.remaining:
-                client.run_windows(windows, full=True, stop=too_many_rows)
+                client.run_windows(windows, full=True, quota=quota)
         else:
-            client.run_windows(windows, full=True, stop=too_many_rows)
+            client.run_windows(windows, full=True, quota=quota)
         rows = collect_rows(windows)
 
         leaves = leaf_windows(windows)
-        remaining, capped = estimate_calls(windows), too_many_rows()
+        remaining, capped = estimate_calls(windows), quota.hit
         expected = sum(w.total or 0 for w in leaves)
         got = sum(len(w.rows) for w in leaves)
         notes = []

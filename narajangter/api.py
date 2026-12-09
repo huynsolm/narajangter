@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import threading
 import time
@@ -140,6 +141,35 @@ class DailyCounter(CallBudget):
                 return False
             self.used += 1
             return True
+
+
+class RowQuota:
+    """한 조회가 저장할 수 있는 행 수. 병렬로 받아도 넘지 않도록 페이지를 받기 전에 자리를 예약하고,
+    받은 뒤 실제 행 수만 남긴다(검사와 반영을 잠금 안에서 처리)."""
+
+    def __init__(self, limit: int, used: int = 0):
+        self.limit = limit
+        self.used = used  # 예약 포함
+        self.hit = False  # 예약이 한 번이라도 거절됐으면 True (상한 도달)
+        self._lock = threading.Lock()
+
+    def reserve(self, n: int) -> bool:
+        with self._lock:
+            if self.used + n > self.limit:
+                self.hit = True
+                return False
+            self.used += n
+            return True
+
+    def release(self, n: int) -> None:
+        with self._lock:
+            self.used -= n
+
+
+def key_id(key: str) -> str:
+    """인증키를 구분하는 짧은 해시 (인증키 원문은 저장·표시하지 않는다).
+    API 호출과 같은 정규화(Encoding 키 → Decoding 키)를 거쳐야 같은 키가 한 카운터·저장소를 쓴다."""
+    return hashlib.sha256(normalize_key(key).encode()).hexdigest()[:16]
 
 
 def _today_kst() -> date:
@@ -498,8 +528,13 @@ class NaraClient:
         return [Window(label, {**base, **params}, a, b)
                 for label, params in queries for a, b in split_periods(start, end, MAX_SPECIFIC_DAYS)]
 
-    def advance_window(self, w: Window, max_pages: int | None = None, stop=None) -> None:
-        """구간 w를 다음 페이지부터 이어 받는다 (max_pages개까지, 끝나거나 예산·stop()이면 멈춤)."""
+    def advance_window(self, w: Window, max_pages: int | None = None, stop=None,
+                       quota: RowQuota | None = None) -> None:
+        """구간 w를 다음 페이지부터 이어 받는다 (max_pages개까지, 끝나거나 예산·stop()·행 상한이면 멈춤).
+
+        quota가 있으면 페이지를 받기 전에 예상 행 수만큼 예약한다. 예약이 안 되면 받지 않고, 받은 페이지가
+        예약보다 많은데 더 예약할 수 없으면 그 페이지는 버리고 next_page를 그대로 둔다(나중에 그 페이지부터).
+        """
         with w.lock:
             params = {**w.params, "inqryBgnDate": f"{w.start:%Y%m%d}", "inqryEndDate": f"{w.end:%Y%m%d}"}
             fetched = 0
@@ -510,12 +545,19 @@ class NaraClient:
                     w.truncated = w.done = True
                     self.truncated = True
                     return
+                expect = PAGE_SIZE if w.total is None else max(min(PAGE_SIZE, w.total - len(w.rows)), 1)
+                if quota and not quota.reserve(expect):
+                    return
                 try:
                     page = self._get(SPECIFIC_URL, {**params, "pageNo": w.next_page, "numOfRows": PAGE_SIZE})
                 except BudgetExhausted:  # 예산을 다 쓰면 받은 데까지 둔다 (다음에 이어 받기)
+                    if quota:
+                        quota.release(expect)
                     self.budget_exhausted = True
                     return
                 except ApiError as e:
+                    if quota:
+                        quota.release(expect)
                     if params.get("prdctClsfcNoNm") == "%":
                         raise ApiError(f"{WILDCARD_FAILED} ({e})") from e
                     raise
@@ -525,22 +567,32 @@ class NaraClient:
                     w.total = page.total_count
                     span = (w.end - w.start).days + 1
                     if w.total > MAX_PAGES * PAGE_SIZE and span > MIN_SPLIT_DAYS:
+                        if quota:
+                            quota.release(expect)  # 부모 첫 페이지는 버린다
                         size = 14 if span > 14 else MIN_SPLIT_DAYS
                         w.children = [Window(w.label, w.params, a, b) for a, b in split_periods(w.start, w.end, size)]
                         return
+                if quota:
+                    extra = len(page.items) - expect
+                    if extra > 0 and not quota.reserve(extra):
+                        quota.release(expect)  # 이 페이지는 반영하지 않는다
+                        return
+                    if extra < 0:
+                        quota.release(-extra)
                 w.rows.extend({**r, "_검색조건": w.label} for r in page.items)
                 w.next_page += 1
                 if not page.items or len(w.rows) >= (w.total or 0):
                     w.done = True
 
-    def run_windows(self, windows: list[Window], full: bool = True, stop=None) -> None:
+    def run_windows(self, windows: list[Window], full: bool = True, stop=None,
+                    quota: RowQuota | None = None) -> None:
         """full=False: 아직 건수를 모르는 구간의 첫 페이지만(규모 확인). full=True: 끝까지 이어 받기.
         최근 구간부터 하고, 맨 앞 1개는 먼저 혼자 받는다(인증키 오류 등이면 여기서 멈춰 호출을 아낀다)."""
         def needs(w: Window) -> bool:
             return w.children is None and (not w.done if full else w.total is None)
 
         def step(w: Window) -> None:
-            self.advance_window(w, None if full else 1, stop)
+            self.advance_window(w, None if full else 1, stop, quota)
 
         todo = sorted((w for w in leaf_windows(windows) if needs(w)), key=lambda w: w.start, reverse=True)
         first = True
