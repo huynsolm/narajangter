@@ -146,3 +146,19 @@ def test_md_text_escapes_markdown_so_values_do_not_become_headings():
     assert md_text("-") == "\\-"  # 단독 '-'가 앞 줄을 큰 제목으로 만들지 않게
     assert md_text("02-385-5600") == "02\\-385\\-5600"
     assert md_text("*이정우*") == "\\*이정우\\*"
+
+
+def test_summary_fills_empty_staff_numbers_with_institution_main_number():
+    from narajangter.tables import procurement_summary, procurement_table, with_main_number
+    base = {"cntrctDlvrReqDate": "20261207", "cntrctDlvrReqChgOrd": "00", "prdctSno": "1", "prdctAmt": "1",
+            "dminsttCd": "Z038965", "_staffNm": "이정우"}
+    rows = [{**base, "cntrctDlvrReqNo": "R1", "_dminsttTelNo": "02-385-5600", "_dminsttFaxNo": "02-351-2209"},
+            {**base, "cntrctDlvrReqNo": "R2", "_staffTel": "055-1", "_dminsttTelNo": "02-385-5600"},
+            {**base, "cntrctDlvrReqNo": "R3"}]
+    summary = procurement_summary(procurement_table(rows)).set_index("계약납품요구번호")
+    assert summary.loc["R1", "담당자 전화"] == "02-385-5600 (기관 대표번호)"
+    assert summary.loc["R1", "담당자 팩스"] == "02-351-2209 (기관 대표번호)"
+    assert summary.loc["R2", "담당자 전화"] == "055-1"  # 담당자 번호가 있으면 그대로
+    assert summary.loc["R3", "담당자 전화"] == "" and summary.loc["R3", "담당자 팩스"] == ""
+    assert summary.loc["R1", "수요기관 대표전화"] == "02-385-5600"  # 대표번호 열은 그대로 유지
+    assert with_main_number("02-1 (기관 대표번호)", "02-1") == "02-1 (기관 대표번호)"  # 두 번 붙지 않음

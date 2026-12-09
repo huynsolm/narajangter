@@ -282,8 +282,21 @@ def procurement_summary(items: pd.DataFrame) -> pd.DataFrame:
     extra = df["물품 수"] - 1
     df.insert(4, "대표품명", df["_품명"].astype(str) + extra.map(lambda n: f" 외 {n}건" if n else ""))
     df = df.drop(columns="_품명")
+    # 담당자 번호가 비어 있으면 수요기관 대표번호로 채운다 (상세 카드와 같은 표시)
+    for staff_col, main_col in (("담당자 전화", "수요기관 대표전화"), ("담당자 팩스", "수요기관 대표팩스")):
+        if staff_col in df.columns and main_col in df.columns:
+            df[staff_col] = [with_main_number(s, m) for s, m in zip(df[staff_col], df[main_col])]
     cols = keys + ["계약명", "대표품명", "물품 수", "총 수량", "금액(원)", "검색조건"] + [c for c in _SUMMARY_FIRST if c != "계약명"]
     return df[[c for c in cols if c in df.columns]].reset_index(drop=True)
+
+
+MAIN_NUMBER_MARK = " (기관 대표번호)"
+
+
+def with_main_number(staff: str, main: str) -> str:
+    """담당자 번호가 없으면 기관 대표번호에 표시를 붙여 쓴다. 둘 다 없으면 빈칸."""
+    staff, main = str(staff or "").strip(), str(main or "").strip()
+    return staff or (main + MAIN_NUMBER_MARK if main else "")
 
 
 def procurement_items(items: pd.DataFrame, number: str, order: str) -> pd.DataFrame:

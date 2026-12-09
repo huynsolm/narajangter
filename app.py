@@ -20,7 +20,7 @@ from narajangter.api import (BID_OPERATIONS, DailyCounter, RowQuota, fit_rows, k
                              split_periods,
                              staff_summary, unique_institution_count, validate_procurement_input)
 from narajangter.tables import (bids_table, delivery_table, institutions_table, latest_change_only,
-                                md_text, procurement_items, procurement_summary, procurement_table, staff_table,
+                                md_text, procurement_items, with_main_number, procurement_summary, procurement_table, staff_table,
                                 to_excel)
 
 st.set_page_config(page_title="나라장터 수요기관 조회", page_icon="🏛️", layout="wide")
@@ -730,11 +730,8 @@ def procurement_detail(key: str, items: pd.DataFrame, row: pd.Series, money: dic
             st.rerun()
     for n in st.session_state.get("proc_detail_notes", {}).get(code, []):
         st.warning(n)
-    tel, fax = row.get("담당자 전화", ""), row.get("담당자 팩스", "")
-    if not tel and row.get("수요기관 대표전화"):
-        tel = f"{row['수요기관 대표전화']} (기관 대표번호)"
-    if not fax and row.get("수요기관 대표팩스"):
-        fax = f"{row['수요기관 대표팩스']} (기관 대표번호)"
+    tel = with_main_number(row.get("담당자 전화", ""), row.get("수요기관 대표전화", ""))
+    fax = with_main_number(row.get("담당자 팩스", ""), row.get("수요기관 대표팩스", ""))
     pairs = [("기관명", row["수요기관"]), ("수요기관구분", row.get("수요기관구분", "")),
              ("담당부서명", row.get("담당부서", "")), ("담당자성명", row.get("담당자", "")),
              ("담당자전화번호", tel), ("담당자 FAX", fax)]
