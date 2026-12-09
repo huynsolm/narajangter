@@ -12,12 +12,28 @@ from datetime import date, timedelta
 import pandas as pd
 import streamlit as st
 
-from narajangter.api import BID_OPERATIONS, MAX_BID_DAYS, ApiError, NaraClient, split_periods
-from narajangter.tables import bids_table, institutions_table, to_excel
+from narajangter.api import (BID_OPERATIONS, CONTRACT_OPERATIONS, MAX_BID_DAYS, MAX_DELIVERY_DAYS, MAX_PAGES,
+                             MAX_SPECIFIC_DAYS, PAGE_SIZE, ApiError, CallBudget, NaraClient, add_contacts, add_staff,
+                             clean_number, latest_order_rows, normalize_period, not_final_count, select_by_name,
+                             split_periods,
+                             staff_summary, unique_institution_count, validate_procurement_input)
+from narajangter.tables import (bids_table, delivery_table, institutions_table, latest_change_only,
+                                procurement_table, staff_table, to_excel)
 
 st.set_page_config(page_title="나라장터 수요기관 조회", page_icon="🏛️", layout="wide")
 
 MAX_PERIOD_DAYS = 180
+MAX_DELIVERY_PERIOD_DAYS = 365
+MAX_CONTACT_LOOKUPS = 300  # 연락처 조회는 수요기관 1곳당 1회 → 너무 많으면 건너뜀 (사용자정보 API 일 10,000회)
+STAFF_WEEKS = 8  # 수요기관 탭: 최근 8주 계약에서 담당자 찾기 (1곳당 최대 8주 × 3업무 = 24회)
+STAFF_WEEKS_BULK = 4  # 납품요구 탭: 최근 4주, 찾으면 바로 멈춤 (1곳당 최대 12회)
+MAX_STAFF_LOOKUPS = 30  # 납품요구 탭에서 담당자를 새로 찾을 최대 기관 수 (계약정보 API 하루 한도 보호)
+STAFF_HELP = ("수요기관정보 API에는 담당자가 없어, 이 기관이 직접 맺은 최근 계약(계약정보 API)의 "
+              "계약 담당부서·담당자를 보여줍니다. 조달청이 대신 계약한 건은 포함되지 않습니다.")
+MAX_PROCUREMENT_PERIOD_DAYS = 365  # 특정품목조달내역 명세: 최대 12개월
+MAX_PROCUREMENT_CALLS = 150  # 업체·품목 조회 1번에 쓰는 실제 호출 수 상한 (쇼핑몰 API 일 1,000회를 납품요구 탭과 같이 씀)
+TRUNCATED_MSG = (f"⚠️ 결과가 너무 많아 한 기간당 최대 {MAX_PAGES * PAGE_SIZE:,}건까지만 가져왔습니다. "
+                 "일부가 빠졌을 수 있으니 기간을 줄이거나 수요기관을 지정해 다시 조회하세요.")
 
 
 # ------------------------------------------------------------------ 설정값
@@ -38,7 +54,8 @@ def check_password() -> bool:
     st.title("🏛️ 나라장터 수요기관 조회")
     entered = st.text_input("접속 비밀번호", type="password")
     if entered:
-        if hmac.compare_digest(entered, password):
+        # bytes로 비교: str끼리 비교하면 한글 비밀번호에서 TypeError가 난다
+        if hmac.compare_digest(entered.encode("utf-8"), password.encode("utf-8")):
             st.session_state["authed"] = True
             st.rerun()
         st.error("비밀번호가 맞지 않습니다.")
@@ -56,17 +73,99 @@ def get_service_key() -> str:
 
 
 # ------------------------------------------------------------------ API 호출 (1시간 캐시: 같은 조회는 호출 횟수 절약)
+# 반환값: (표, 일부만 가져왔는지 여부)
 @st.cache_data(ttl=3600, show_spinner=False)
-def fetch_institutions(key: str, name: str, code: str) -> pd.DataFrame:
-    return institutions_table(NaraClient(key).search_institutions(name=name, code=code))
+def fetch_institutions(key: str, name: str, code: str) -> tuple[pd.DataFrame, bool]:
+    client = NaraClient(key)
+    return institutions_table(client.search_institutions(name=name, code=code), keyword=name), client.truncated
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_bids(key: str, start: date, end: date, kinds: tuple[str, ...], name: str, code: str,
-               keyword: str) -> pd.DataFrame:
-    rows = NaraClient(key).search_bids(start, end, list(kinds), dminstt_name=name,
-                                       dminstt_code=code, keyword=keyword)
-    return bids_table(rows)
+               keyword: str) -> tuple[pd.DataFrame, bool]:
+    client = NaraClient(key)
+    rows = client.search_bids(start, end, list(kinds), dminstt_name=name, dminstt_code=code, keyword=keyword)
+    return bids_table(rows), client.truncated
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_delivery_rows(key: str, start: date, end: date, name: str,
+                        code: str) -> tuple[list[dict], bool, int]:
+    """기간·수요기관 기준 납품요구 원자료(모든 변경차수). 건명은 여기서 거르지 않는다
+    → 검색어만 바꿔 다시 조회하면 API를 다시 부르지 않고 캐시를 쓴다.
+    반환값: (행, 일부만 가져왔는지, 기간 밖 변경을 확인하지 못한 건수)"""
+    client = NaraClient(key)
+    rows = client.fetch_delivery_requests(start, end, dminstt_name=name, dminstt_code=code)
+    return rows, client.truncated, client.unverified_changes
+
+
+@st.cache_resource(ttl=3600)
+def contact_store() -> dict[str, dict]:
+    """수요기관코드 → 연락처(못 찾았으면 빈 dict). 공개 정보라 사용자 간에 같이 써도 된다."""
+    return {}
+
+
+def lookup_contacts(key: str, rows: list[dict]) -> tuple[dict[str, dict], str]:
+    """처음 보는 수요기관만 조회하고 결과를 저장해 둔다. 반환값: (연락처, 안내문)"""
+    store = contact_store()
+    todo = [r for r in rows if r.get("dminsttCd") and r.get("dminsttBizno") and r["dminsttCd"] not in store]
+    n = unique_institution_count(todo)
+    note = ""
+    if n > MAX_CONTACT_LOOKUPS:
+        note = (f"새로 조회할 수요기관이 {n:,}곳이라 전화번호 조회를 건너뛰었습니다(최대 {MAX_CONTACT_LOOKUPS}곳). "
+                "수요기관명을 넣거나 기간을 줄여 다시 조회하세요.")
+    elif n:
+        try:
+            client = NaraClient(key)
+            found = client.institution_contacts(todo)
+            # 재검색 상한 때문에 시도하지 않은 기관은 '없음'으로 저장하지 않는다 → 다음 조회에서 다시 시도
+            for code in {r["dminsttCd"] for r in todo} - client.skipped_contacts:
+                store[code] = found.get(code, {})
+        except ApiError as e:
+            note = f"납품요구는 가져왔지만 수요기관 전화번호는 가져오지 못했습니다: {e}"
+    return {r["dminsttCd"]: store[r["dminsttCd"]] for r in rows if r.get("dminsttCd") in store}, note
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_staff(key: str, code: str) -> pd.DataFrame:
+    """수요기관 1곳의 최근 STAFF_WEEKS주 자체계약 담당자 목록."""
+    return staff_table(staff_summary(NaraClient(key).institution_staff(code, STAFF_WEEKS)))
+
+
+@st.cache_resource(ttl=3600)
+def staff_store() -> dict[str, dict]:
+    """수요기관코드 → 최근 계약 담당자(못 찾았으면 빈 dict). 공개 정보라 사용자 간에 같이 써도 된다."""
+    return {}
+
+
+def lookup_staff(key: str, rows: list[dict]) -> tuple[dict[str, dict], str]:
+    """처음 보는 수요기관만 계약정보 API로 찾아 저장해 둔다. 반환값: (담당자, 안내문)"""
+    store = staff_store()
+    todo = sorted({r["dminsttCd"] for r in rows if r.get("dminsttCd")} - store.keys())
+    note = ""
+    if len(todo) > MAX_STAFF_LOOKUPS:
+        # 납품요구가 많은 기관부터 찾는다
+        counts = {c: sum(r.get("dminsttCd") == c for r in rows) for c in todo}
+        todo = sorted(todo, key=lambda c: -counts[c])
+        note = (f"새로 찾을 수요기관이 {len(todo):,}곳이라 납품요구가 많은 {MAX_STAFF_LOOKUPS}곳만 담당자를 찾았습니다. "
+                "나머지는 같은 조건으로 한 번 더 조회하면 이어서 찾습니다.")
+        todo = todo[:MAX_STAFF_LOOKUPS]
+    if todo:
+        try:
+            store.update(NaraClient(key).latest_staff(todo, STAFF_WEEKS_BULK))
+        except ApiError as e:
+            note = f"수요기관 담당자는 가져오지 못했습니다(계약정보 API 활용신청 확인): {e}"
+    return {r["dminsttCd"]: store[r["dminsttCd"]] for r in rows if r.get("dminsttCd") in store}, note
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_procurement(key: str, start: date, end: date, bizno: str, item_no: str, mode: str,
+                      name: str) -> tuple[list[dict], bool, bool, int]:
+    """반환값: (행, 페이지 상한으로 잘림, 호출 상한으로 일부만, 실제 호출 수)"""
+    budget = CallBudget(MAX_PROCUREMENT_CALLS)
+    client = NaraClient(key, budget=budget)
+    rows = client.search_procurement(start, end, bizno=bizno, item_no=item_no, mode=mode, dminstt_name=name)
+    return rows, client.truncated, client.budget_exhausted, budget.used
 
 
 def contacts_table(bids: pd.DataFrame) -> pd.DataFrame:
@@ -94,9 +193,10 @@ def institution_tab(key: str) -> None:
         if not (name.strip() or code.strip()):
             st.warning("수요기관명 또는 코드를 입력하세요.")
         else:
-            with st.spinner("수요기관 정보를 가져오는 중…"):
+            with st.spinner("수요기관 정보를 가져오는 중… (1980년~올해 등록 기관을 1년씩 나눠 찾아서 10~20초 걸립니다)"):
                 try:
-                    st.session_state["inst_df"] = fetch_institutions(key, name.strip(), code.strip())
+                    st.session_state["inst_df"], st.session_state["inst_cut"] = fetch_institutions(
+                        key, name.strip(), code.strip())
                 except ApiError as e:
                     st.error(str(e))
 
@@ -107,19 +207,49 @@ def institution_tab(key: str) -> None:
         st.info("검색 결과가 없습니다. 기관명을 더 짧게 입력해 보세요.")
         return
 
+    if st.session_state.get("inst_cut"):
+        st.warning(TRUNCATED_MSG)
     st.write(f"**{len(df):,}개 기관**  ·  행을 클릭해 선택하면 '발주 조회' 탭에 자동으로 채워집니다.")
     event = st.dataframe(
         df, use_container_width=True, hide_index=True, on_select="rerun", selection_mode="single-row",
         column_config={"홈페이지": st.column_config.LinkColumn("홈페이지")},
     )
     rows = event.selection.rows if event and event.selection else []
+    sheets = {"수요기관정보": df}
     if rows:
         picked = df.iloc[rows[0]]
         st.session_state["picked_inst"] = picked.to_dict()
         st.success(f"선택됨: **{picked['수요기관명']}** ({picked['수요기관코드']}) → '📋 발주 조회' 탭으로 이동하세요.")
+        staff = institution_staff_section(key, picked)
+        if staff is not None and not staff.empty:
+            sheets["담당자(최근계약)"] = staff.assign(수요기관명=picked["수요기관명"])
 
-    st.download_button("📥 엑셀 다운로드", to_excel({"수요기관정보": df}),
-                       file_name="수요기관정보.xlsx", type="primary")
+    st.download_button("📥 엑셀 다운로드", to_excel(sheets), file_name="수요기관정보.xlsx", type="primary")
+
+
+def institution_staff_section(key: str, picked: pd.Series) -> pd.DataFrame | None:
+    """선택한 기관의 담당부서·담당자 (버튼을 눌렀을 때만 API 호출)."""
+    code = str(picked["수요기관코드"])
+    st.markdown("#### 👤 담당부서 · 담당자")
+    st.caption(STAFF_HELP + f" 최근 {STAFF_WEEKS}주 계약 기준.")
+    staff_by_code: dict = st.session_state.setdefault("staff_by_code", {})
+    calls = STAFF_WEEKS * len(CONTRACT_OPERATIONS)
+    if code not in staff_by_code and st.button(f"담당자 찾기 (계약정보 API 약 {calls}회 호출)", key=f"staff_{code}"):
+        with st.spinner("최근 계약에서 담당자를 찾는 중… (20~40초)"):
+            try:
+                staff_by_code[code] = fetch_staff(key, code)
+            except ApiError as e:
+                st.error(f"담당자를 가져오지 못했습니다(계약정보 API 활용신청 확인): {e}")
+    staff = staff_by_code.get(code)
+    if staff is None:
+        return None
+    if staff.empty:
+        st.info(f"최근 {STAFF_WEEKS}주 동안 이 기관이 직접 맺은 계약이 없어 담당자를 찾지 못했습니다. "
+                "상위 기관이나 조달청이 대신 계약했을 수 있습니다.")
+        return staff
+    st.dataframe(staff, use_container_width=True, hide_index=True, column_config={
+        "계약 상세": st.column_config.LinkColumn("계약 상세", display_text="열기")})
+    return staff
 
 
 def bids_tab(key: str) -> None:
@@ -142,19 +272,21 @@ def bids_tab(key: str) -> None:
         submitted = st.form_submit_button("🔍 조회", type="primary")
 
     if submitted:
-        start, end = (period if isinstance(period, tuple) and len(period) == 2 else (period, period))
+        start, end = normalize_period(period) or (None, None)
         if not (name.strip() or code.strip()):
             st.warning("수요기관명 또는 코드를 입력하세요.")
         elif not kinds:
             st.warning("업무구분을 하나 이상 고르세요.")
+        elif start is None:
+            st.warning("조회 기간을 선택하세요.")
         elif (end - start).days + 1 > MAX_PERIOD_DAYS:
             st.warning(f"기간은 최대 {MAX_PERIOD_DAYS}일까지 조회할 수 있습니다.")
         else:
             calls = len(split_periods(start, end, MAX_BID_DAYS)) * len(kinds)
             with st.spinner(f"입찰공고를 가져오는 중… (API를 약 {calls}번 이상 호출합니다)"):
                 try:
-                    st.session_state["bid_df"] = fetch_bids(key, start, end, tuple(kinds),
-                                                            name.strip(), code.strip(), keyword.strip())
+                    st.session_state["bid_df"], st.session_state["bid_cut"] = fetch_bids(
+                        key, start, end, tuple(kinds), name.strip(), code.strip(), keyword.strip())
                     st.session_state["bid_label"] = f"{name or code}_{start:%Y%m%d}-{end:%Y%m%d}"
                 except ApiError as e:
                     st.error(str(e))
@@ -166,6 +298,8 @@ def bids_tab(key: str) -> None:
         st.info("해당 기간에 공고가 없습니다. 기간을 늘리거나 업무구분을 추가해 보세요.")
         return
 
+    if st.session_state.get("bid_cut"):
+        st.warning(TRUNCATED_MSG)
     m1, m2, m3 = st.columns(3)
     m1.metric("공고 건수", f"{len(df):,}건")
     m2.metric("추정가격 합계", f"{df['추정가격(원)'].sum():,.0f}원")
@@ -190,6 +324,167 @@ def bids_tab(key: str) -> None:
                        file_name=f"발주_{label}.xlsx", type="primary")
 
 
+def delivery_tab(key: str) -> None:
+    st.subheader("납품요구 검색 (나라장터쇼핑몰)")
+    st.caption("납품요구건명에 들어간 단어로 찾습니다. 여러 단어를 띄어 쓰면 모두 포함된 건만 보여줍니다. "
+               "예) 책상 의자 · 자료는 접수일 하루 뒤부터 조회됩니다.")
+    picked = st.session_state.get("picked_inst") or {}
+    today = date.today()
+    with st.form("dlvr_form"):
+        keyword = st.text_input("납품요구건명 (필수)")
+        c1, c2, c3 = st.columns([2, 1, 2])
+        name = c1.text_input("수요기관명 (선택, 넣으면 빨라집니다)", value=picked.get("수요기관명", ""))
+        code = c2.text_input("수요기관코드 (선택)", value=picked.get("수요기관코드", ""), key="dlvr_code")
+        period = c3.date_input("납품요구접수 기간", value=(today - timedelta(days=30), today),
+                               max_value=today, format="YYYY-MM-DD", key="dlvr_period")
+        with_contacts = st.checkbox("수요기관 전화·팩스·주소 함께 가져오기", value=True,
+                                    help="수요기관 1곳당 사용자정보 API를 1번 더 호출합니다.")
+        with_staff = st.checkbox("수요기관 담당부서·담당자 함께 찾기 (최근 계약 기준)", value=True,
+                                 help=STAFF_HELP + f" 수요기관 1곳당 계약정보 API를 최대 {STAFF_WEEKS_BULK * len(CONTRACT_OPERATIONS)}번 "
+                                 f"호출합니다(최근 {STAFF_WEEKS_BULK}주).")
+        submitted = st.form_submit_button("🔍 조회", type="primary")
+
+    if submitted:
+        start, end = normalize_period(period) or (None, None)
+        if not keyword.strip():
+            st.warning("납품요구건명에 찾을 단어를 입력하세요.")
+        elif start is None:
+            st.warning("조회 기간을 선택하세요.")
+        elif (end - start).days + 1 > MAX_DELIVERY_PERIOD_DAYS:
+            st.warning(f"기간은 최대 {MAX_DELIVERY_PERIOD_DAYS}일까지 조회할 수 있습니다.")
+        else:
+            if not (name.strip() or code.strip()):
+                st.info("수요기관을 지정하지 않으면 전국 납품요구를 모두 받아서 거르므로 오래 걸리고 "
+                        "하루 호출 한도를 많이 씁니다. 가능하면 기간을 짧게 잡으세요.")
+            calls = len(split_periods(start, end, MAX_DELIVERY_DAYS))
+            with st.spinner(f"납품요구를 가져오는 중… (API를 최소 {calls}번 호출합니다)"):
+                try:
+                    rows, cut, unverified = fetch_delivery_rows(key, start, end, name.strip(), code.strip())
+                    rows = select_by_name(rows, keyword.strip())
+                    contacts, note = lookup_contacts(key, rows) if with_contacts else ({}, "")
+                    if with_staff:
+                        staff, staff_note = lookup_staff(key, rows)
+                        rows, note = add_staff(rows, staff), f"{note} {staff_note}"
+                    if unverified:
+                        note = (f"{unverified:,}건은 기간 이후의 변경 내역을 확인하지 못해 금액이 최신이 아닐 수 있습니다. "
+                                "기간을 줄여 다시 조회하세요. ") + note
+                    st.session_state["dlvr_df"] = delivery_table(add_contacts(rows, contacts))
+                    st.session_state["dlvr_cut"], st.session_state["dlvr_note"] = cut, note.strip()
+                    st.session_state["dlvr_label"] = f"{keyword.strip()}_{start:%Y%m%d}-{end:%Y%m%d}"
+                except ApiError as e:
+                    st.error(str(e))
+
+    df: pd.DataFrame | None = st.session_state.get("dlvr_df")
+    if df is None:
+        return
+    if st.session_state.get("dlvr_cut"):
+        st.warning(TRUNCATED_MSG)
+    if st.session_state.get("dlvr_note"):
+        st.warning(st.session_state["dlvr_note"])
+    if df.empty:
+        st.info("조건에 맞는 납품요구가 없습니다. 단어를 줄이거나 기간을 늘려 보세요.")
+        return
+
+    latest = latest_change_only(df)
+    m1, m2, m3 = st.columns(3)
+    m1.metric("납품요구 건수", f"{len(latest):,}건", help="같은 납품요구번호의 변경차수는 1건으로 셉니다.")
+    m2.metric("납품요구금액 합계", f"{latest['납품요구금액(원)'].sum():,.0f}원", help="각 건의 최종 변경차수 금액 기준")
+    m3.metric("업체 수", f"{latest['업체명'].nunique():,}곳")
+
+    only_latest = st.toggle("변경차수는 최신 것만 보기", value=True)
+    shown = latest if only_latest else df
+    st.dataframe(shown, use_container_width=True, hide_index=True, column_config={
+        "납품요구금액(원)": st.column_config.NumberColumn(format="localized"),
+        "납품요구수량": st.column_config.NumberColumn(format="localized"),
+    })
+    label = st.session_state.get("dlvr_label", "납품요구")
+    st.download_button("📥 엑셀 다운로드", to_excel({"납품요구": shown}),
+                       file_name=f"납품요구_{label}.xlsx", type="primary")
+
+
+def procurement_tab(key: str) -> None:
+    st.subheader("업체·품목 조달실적")
+    st.caption("업체사업자등록번호나 세부품명번호 중 **하나만 넣어도** 됩니다. 나라장터쇼핑몰 납품요구와 총액계약의 "
+               "물품별 실적을 보여줍니다. 자료는 등록일 하루 뒤부터 조회됩니다.")
+    today = date.today()
+    with st.form("proc_form"):
+        c1, c2 = st.columns(2)
+        bizno = c1.text_input("업체사업자등록번호", placeholder="예) 123-45-67890")
+        item_no = c2.text_input("세부품명번호", placeholder="예) 5610170301 (10자리, 품명번호 8자리도 가능)")
+        c3, c4 = st.columns([2, 3])
+        yesterday = today - timedelta(days=1)  # 자료는 등록일 하루 뒤부터 → 기본은 어제까지 최근 30일(양 끝 포함)
+        period = c3.date_input("계약·납품요구 기간", value=(yesterday - timedelta(days=29), yesterday),
+                               max_value=today, format="YYYY-MM-DD", key="proc_period")
+        name = c4.text_input("수요기관명 (선택)", key="proc_name")
+        mode_label = st.radio("둘 다 입력했을 때", ["이 업체의 이 품목만 (AND)", "업체 또는 품목에 해당하는 전체 실적 (OR)"],
+                              horizontal=True, help="하나만 입력하면 이 선택은 쓰지 않습니다.")
+        submitted = st.form_submit_button("🔍 조회", type="primary")
+
+    if submitted:
+        bizno, item_no = clean_number(bizno), clean_number(item_no)
+        start, end = normalize_period(period) or (None, None)
+        mode = "or" if "OR" in mode_label else "and"
+        problem = validate_procurement_input(bizno, item_no)
+        if problem:
+            st.warning(problem)
+        elif start is None:
+            st.warning("조회 기간을 선택하세요.")
+        elif (end - start).days + 1 > MAX_PROCUREMENT_PERIOD_DAYS:
+            st.warning(f"기간은 최대 {MAX_PROCUREMENT_PERIOD_DAYS}일까지 조회할 수 있습니다.")
+        else:
+            windows = len(split_periods(start, end, MAX_SPECIFIC_DAYS))
+            with st.spinner(f"조달실적을 가져오는 중… ({MAX_SPECIFIC_DAYS}일씩 {windows}구간, 최대 {MAX_PROCUREMENT_CALLS}회 호출)"):
+                try:
+                    rows, cut, partial, used = fetch_procurement(key, start, end, bizno, item_no, mode, name.strip())
+                    notes = []
+                    if partial:
+                        notes.append(f"⚠️ 호출 상한({MAX_PROCUREMENT_CALLS}회)에 도달해 **일부만** 가져왔습니다. "
+                                     "기간을 줄이거나 수요기관명·업체·품목을 함께 넣어 다시 조회하세요.")
+                    if cut:
+                        notes.append(TRUNCATED_MSG)
+                    stale = not_final_count(rows)
+                    if stale:
+                        notes.append(f"{stale:,}건은 조회 기간 뒤에 변경이 있어, 금액이 현재 최종 금액과 다를 수 있습니다.")
+                    st.session_state["proc_rows"] = rows
+                    st.session_state["proc_notes"] = notes
+                    st.session_state["proc_cond"] = {
+                        "업체사업자등록번호": bizno, "세부품명번호": item_no,
+                        "둘 다 입력 시": mode_label if (bizno and item_no) else "",
+                        "기간": f"{start:%Y-%m-%d} ~ {end:%Y-%m-%d}", "수요기관명": name.strip(),
+                        "API 호출 수": used, "안내": " / ".join(n.replace("**", "").replace("⚠️ ", "") for n in notes),
+                    }
+                except ApiError as e:
+                    st.error(str(e))
+
+    rows: list[dict] | None = st.session_state.get("proc_rows")
+    if rows is None:
+        return
+    for note in st.session_state.get("proc_notes", []):
+        st.warning(note)
+    if not rows:
+        st.info("조건에 맞는 실적이 없습니다. 기간을 늘리거나 번호를 확인해 보세요.")
+        return
+
+    latest = procurement_table(latest_order_rows(rows))
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("계약·납품요구 건수", f"{latest['계약납품요구번호'].nunique():,}건")
+    m2.metric("금액 합계", f"{latest['금액(원)'].sum():,.0f}원",
+              help="각 건의 '조회 기간 안 최신 차수' 금액 합계입니다. 기간 뒤 변경은 반영되지 않습니다.")
+    m3.metric("업체 수", f"{latest['업체사업자등록번호'].nunique():,}곳")
+    m4.metric("수요기관 수", f"{latest['수요기관'].nunique():,}곳")
+
+    only_latest = st.toggle("조회 기간 안 최신 차수만 보기", value=True, key="proc_latest",
+                            help="끄면 변경 이력(이전 차수)까지 모두 보여줍니다.")
+    shown = latest if only_latest else procurement_table(rows)
+    st.dataframe(shown, use_container_width=True, hide_index=True, column_config={
+        c: st.column_config.NumberColumn(format="localized") for c in ("단가(원)", "금액(원)", "증감금액(원)", "수량")})
+    cond = pd.DataFrame([{**st.session_state.get("proc_cond", {}),
+                          "표시 기준": ("조회 기간 안 최신 차수만 (금액 합계 기준과 같음)" if only_latest
+                                    else "전체 변경 이력 (이전 차수 포함, 행을 더하면 중복 집계됨)")}])
+    st.download_button("📥 엑셀 다운로드", to_excel({"조달실적": shown, "조회조건": cond}),
+                       file_name="업체품목_조달실적.xlsx", type="primary")
+
+
 def main() -> None:
     if not check_password():
         return
@@ -201,11 +496,15 @@ def main() -> None:
         st.info("왼쪽 사이드바에 인증키를 입력하거나, 관리자가 SERVICE_KEY를 설정해야 사용할 수 있습니다.")
         return
 
-    tab1, tab2 = st.tabs(["🏢 수요기관 찾기", "📋 발주 조회"])
+    tab1, tab2, tab3, tab4 = st.tabs(["🏢 수요기관 찾기", "📋 발주 조회", "📦 납품요구 검색", "🔎 업체·품목 조달실적"])
     with tab1:
         institution_tab(key)
     with tab2:
         bids_tab(key)
+    with tab3:
+        delivery_tab(key)
+    with tab4:
+        procurement_tab(key)
 
 
 main()

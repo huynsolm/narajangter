@@ -55,8 +55,91 @@ BID_COLUMNS = {
     "bidNtceDtlUrl": "상세보기",
 }
 
-MONEY_COLUMNS = {"추정가격(원)", "배정예산(원)"}
-URL_COLUMNS = {"상세보기", "홈페이지"}
+# 납품요구(나라장터쇼핑몰): 화면/엑셀에 보여줄 열
+DELIVERY_COLUMNS = {
+    "dlvrReqRcptDate": "납품요구접수일자",
+    "dlvrReqNo": "납품요구번호",
+    "dlvrReqChgOrd": "변경차수",
+    "dlvrReqNm": "납품요구건명",
+    "dminsttNm": "수요기관",
+    "_dminsttTelNo": "수요기관 전화",
+    "_dminsttFaxNo": "수요기관 팩스",
+    "_dminsttAdrs": "수요기관 주소",
+    "_staffDept": "담당부서(최근 계약)",
+    "_staffNm": "담당자(최근 계약)",
+    "_staffTel": "담당자 전화(최근 계약)",
+    "_staffDate": "담당자 확인 계약일",
+    "dminsttRgnNm": "수요기관지역",
+    "dmndInsttDivNm": "수요기관구분",
+    "corpNm": "업체명",
+    "corpBizno": "업체사업자등록번호",
+    "corpEntrprsDivNm": "업체기업구분",
+    "rprsntPrdctClsfcNoNm": "대표품명",
+    "rprsntDtilPrdctClsfcNoNm": "대표세부품명",
+    "dlvrReqQty": "납품요구수량",
+    "dlvrReqAmt": "납품요구금액(원)",
+    "maxDlvrTmlmtDate": "최대납품기한",
+    "cntrctCnclsStleNm": "계약체결형태",
+    "masYn": "다수공급자계약",
+    "exclcProdctYn": "우수제품",
+    "fnlDlvrReqYn": "최종납품요구",
+    "cntrctNo": "계약번호",
+    "dminsttCd": "수요기관코드",
+    "dminsttBizno": "수요기관사업자등록번호",
+}
+
+# 업체·품목 조달실적 (특정품목조달내역): 1행 = 계약·납품요구의 물품 1개
+PROCUREMENT_COLUMNS = {
+    "cntrctDlvrReqDate": "계약납품요구일자",
+    "cntrctDlvrReqNo": "계약납품요구번호",
+    "cntrctDlvrReqChgOrd": "변경차수",
+    "prdctSno": "물품순번",
+    "cntrctDlvrReqNm": "계약명",
+    "_검색조건": "검색조건",
+    "prcrmntDivNm": "조달구분",
+    "cntrctDivNm": "계약구분",
+    "cntrctDlvrDivNm": "계약납품구분",
+    "dminsttNm": "수요기관",
+    "dminsttRgnNm": "수요기관지역",
+    "dmndInsttDivNm": "수요기관구분",
+    "corpNm": "업체명",
+    "bizno": "업체사업자등록번호",
+    "corpEntrprsDivNmNm": "업체기업구분",
+    "prdctClsfcNoNm": "품명",
+    "dtilPrdctClsfcNoNm": "세부품명",
+    "dtilPrdctClsfcNo": "세부품명번호",
+    "prdctIdntNoNm": "물품규격명",
+    "prdctUprc": "단가(원)",
+    "prdctQty": "수량",
+    "prdctUnit": "단위",
+    "prdctAmt": "금액(원)",
+    "incdecQty": "증감수량",
+    "incdecAmt": "증감금액(원)",
+    "fnlCntrctDlvrReqChgOrdYn": "최종변경차수",
+    "masYn": "다수공급자계약",
+    "exclcProdctYn": "우수제품",
+    "cntrctMthdNm": "계약방법",
+    "dlvrTmlmtDate": "납품기한",
+    "dminsttCd": "수요기관코드",
+    "prdctIdntNo": "물품식별번호",
+}
+
+# 수요기관 담당자 (계약정보서비스: 기관이 직접 맺은 계약의 계약 담당자)
+STAFF_COLUMNS = {
+    "dept": "담당부서",
+    "name": "담당자",
+    "tel": "담당자 전화",
+    "fax": "담당자 팩스",
+    "count": "계약 건수",
+    "date": "최근 계약일",
+    "kind": "최근 계약 업무",
+    "cntrctNm": "최근 계약명",
+    "url": "계약 상세",
+}
+
+MONEY_COLUMNS = {"추정가격(원)", "배정예산(원)", "납품요구금액(원)", "단가(원)", "금액(원)", "증감금액(원)"}
+NUMBER_COLUMNS = {"납품요구수량", "계약 건수", "수량", "증감수량"}
+URL_COLUMNS = {"상세보기", "홈페이지", "계약 상세"}
 
 
 def to_table(rows: list[dict], columns: dict[str, str]) -> pd.DataFrame:
@@ -68,14 +151,22 @@ def to_table(rows: list[dict], columns: dict[str, str]) -> pd.DataFrame:
     df = df[list(columns)].rename(columns=columns).fillna("")
     for col in MONEY_COLUMNS & set(df.columns):
         df[col] = pd.to_numeric(df[col].astype(str).str.replace(",", ""), errors="coerce")
+    for col in NUMBER_COLUMNS & set(df.columns):
+        df[col] = pd.to_numeric(df[col].astype(str).str.replace(",", ""), errors="coerce")
     return df
 
 
-def institutions_table(rows: list[dict]) -> pd.DataFrame:
+def institutions_table(rows: list[dict], keyword: str = "") -> pd.DataFrame:
+    """수요기관 표. keyword를 주면 이름이 정확히 같은 기관 → 그 이름으로 시작하는 기관 → 나머지 순."""
     df = to_table(rows, INSTITUTION_COLUMNS)
-    if not df.empty:
-        df = df.drop_duplicates(subset=["수요기관코드"]).sort_values("수요기관명").reset_index(drop=True)
-    return df
+    if df.empty:
+        return df
+    df = df.drop_duplicates(subset=["수요기관코드"])
+    key = keyword.replace(" ", "")
+    names = df["수요기관명"].astype(str).str.replace(" ", "")
+    rank = (names != key).astype(int) + (~names.str.startswith(key)).astype(int) if key else 0
+    return (df.assign(_rank=rank).sort_values(["_rank", "수요기관명"])
+            .drop(columns="_rank").reset_index(drop=True))
 
 
 def bids_table(rows: list[dict]) -> pd.DataFrame:
@@ -83,6 +174,22 @@ def bids_table(rows: list[dict]) -> pd.DataFrame:
     if not df.empty:
         df = df.sort_values("공고일시", ascending=False).reset_index(drop=True)
     return df
+
+
+def delivery_table(rows: list[dict]) -> pd.DataFrame:
+    df = to_table(rows, DELIVERY_COLUMNS)
+    if not df.empty:
+        df = df.sort_values(["납품요구접수일자", "납품요구번호", "변경차수"],
+                            ascending=[False, True, True]).reset_index(drop=True)
+    return df
+
+
+def latest_change_only(df: pd.DataFrame) -> pd.DataFrame:
+    """납품요구번호마다 가장 큰 변경차수 행만 남긴다 (금액 합계를 중복 없이 내기 위해)."""
+    if df.empty:
+        return df
+    return (df.sort_values("변경차수").drop_duplicates("납품요구번호", keep="last")
+            .sort_values("납품요구접수일자", ascending=False).reset_index(drop=True))
 
 
 def to_excel(sheets: dict[str, pd.DataFrame]) -> bytes:
@@ -119,3 +226,23 @@ def _style_sheet(ws, df: pd.DataFrame) -> None:
                 if isinstance(cell.value, str) and cell.value.startswith("http"):
                     cell.hyperlink = cell.value
                     cell.style = "Hyperlink"
+
+
+def staff_table(summary: list[dict]) -> pd.DataFrame:
+    """담당자 요약(staff_summary 결과) → 표. 최근 계약일 → 계약 건수 순."""
+    df = to_table(summary, STAFF_COLUMNS)
+    if df.empty:
+        return df
+    return df.sort_values(["최근 계약일", "계약 건수"], ascending=False).reset_index(drop=True)
+
+
+def procurement_table(rows: list[dict]) -> pd.DataFrame:
+    """업체·품목 조달실적 표. 최신 일자 → 번호 → 차수 → 물품순번 순."""
+    df = to_table(rows, PROCUREMENT_COLUMNS)
+    if df.empty:
+        return df
+    order = pd.to_numeric(df["물품순번"], errors="coerce")
+    return (df.assign(_sno=order)
+            .sort_values(["계약납품요구일자", "계약납품요구번호", "변경차수", "_sno"],
+                         ascending=[False, True, True, True])
+            .drop(columns="_sno").reset_index(drop=True))

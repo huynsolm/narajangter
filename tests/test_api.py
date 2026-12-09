@@ -110,7 +110,7 @@ def test_search_bids_splits_periods_and_tags_kind():
     assert {r["_업무구분"] for r in rows} == {"물품", "용역"}
 
 
-def test_search_institutions_falls_back_to_yearly_when_wide_range_rejected():
+def test_search_institutions_skips_rejected_wide_range_legacy():
     def handler(url, params):
         if params["inqryBgnDt"].startswith("1900"):
             return {"response": {"header": {"resultCode": "07", "resultMsg": "입력범위값 초과 에러"}}}
@@ -142,3 +142,398 @@ def test_dedupe_bids():
 def test_missing_key():
     with pytest.raises(ApiError):
         NaraClient("  ")
+
+
+# ---- 납품요구 ---------------------------------------------------------------
+from narajangter.api import MAX_PAGES, filter_by_name  # noqa: E402
+
+
+def test_filter_by_name_all_words_ignoring_spaces_and_case():
+    rows = [{"dlvrReqNm": "2026년 사무용 책상 및 의자 구매"}, {"dlvrReqNm": "책상 구매"},
+            {"dlvrReqNm": "LED 조명 교체"}]
+    assert filter_by_name(rows, "dlvrReqNm", "책상 의자") == [rows[0]]
+    assert filter_by_name(rows, "dlvrReqNm", "사무용책상") == [rows[0]]  # 띄어쓰기 무시
+    assert filter_by_name(rows, "dlvrReqNm", "led") == [rows[2]]  # 대소문자 무시
+    assert filter_by_name(rows, "dlvrReqNm", "  ") == rows
+
+
+def test_search_delivery_requests_splits_month_and_filters_name():
+    def handler(url, params):
+        return ok([
+            {"dlvrReqNo": f"R{params['inqryBgnDate']}", "dlvrReqChgOrd": "00", "dlvrReqNm": "사무용 책상 구매"},
+            {"dlvrReqNo": f"X{params['inqryBgnDate']}", "dlvrReqChgOrd": "00", "dlvrReqNm": "복사용지 구매"},
+        ])
+
+    s = FakeSession(handler)
+    rows = NaraClient("k", session=s).search_delivery_requests(
+        date(2026, 1, 1), date(2026, 2, 28), name_keyword="책상", dminstt_name="강원대학교")
+    # 59일 → 28일 단위 3번 (1/1~1/28, 1/29~2/25, 2/26~2/28)
+    assert len(s.calls) == 3
+    url, params = s.calls[0]
+    assert url.endswith("ShoppingMallPrdctInfoService/getDlvrReqInfoList")
+    assert params["inqryDiv"] == "1" and params["dminsttNm"] == "강원대학교"
+    assert params["inqryBgnDate"] == "20260101" and params["inqryEndDate"] == "20260128"
+    assert s.calls[2][1]["inqryBgnDate"] == "20260226" and s.calls[2][1]["inqryEndDate"] == "20260228"
+    assert "dminsttCd" not in params
+    assert [r["dlvrReqNm"] for r in rows] == ["사무용 책상 구매"] * 3
+
+
+def test_delivery_dedupes_same_number_and_change_order_only():
+    def handler(url, params):
+        return ok([{"dlvrReqNo": "A", "dlvrReqChgOrd": "00", "dlvrReqNm": "책상"},
+                   {"dlvrReqNo": "A", "dlvrReqChgOrd": "00", "dlvrReqNm": "책상"},
+                   {"dlvrReqNo": "A", "dlvrReqChgOrd": "01", "dlvrReqNm": "책상"}])
+
+    rows = NaraClient("k", session=FakeSession(handler)).search_delivery_requests(
+        date(2026, 1, 1), date(2026, 1, 5), name_keyword="책상")
+    assert [(r["dlvrReqNo"], r["dlvrReqChgOrd"]) for r in rows] == [("A", "00"), ("A", "01")]
+
+
+def test_truncated_flag_when_page_cap_reached():
+    def handler(url, params):
+        return ok([{"i": params["pageNo"], "k": n} for n in range(100)], total=10**6)
+
+    client = NaraClient("k", session=FakeSession(handler))
+    assert client.truncated is False
+    rows = client._get_all("http://x", {})
+    assert len(rows) == MAX_PAGES * 100 and client.truncated is True
+
+
+def test_not_truncated_when_all_fetched():
+    client = NaraClient("k", session=FakeSession(lambda u, p: ok([{"a": 1}], total=1)))
+    client._get_all("http://x", {})
+    assert client.truncated is False
+
+
+# ---- 실제 API에서 확인한 오류 형태 (2026-12-08, 수요기관 API에 기간 13개월 이상 요청 시) ----------
+NKONEPS_RANGE_ERROR = {"nkoneps.com.response.ResponseError": {
+    "header": {"resultCode": "07", "resultMsg": "입력범위값 초과 에러"}}}
+
+
+def test_parse_nkoneps_wrapped_error_is_error_not_empty():
+    with pytest.raises(ApiError, match="07"):
+        _parse(NKONEPS_RANGE_ERROR)
+
+
+def test_search_institutions_uses_yearly_windows_from_1980():
+    def handler(url, params):
+        b, e = params["inqryBgnDt"], params["inqryEndDt"]
+        if b[:4] != e[:4]:  # 1년 넘는 기간은 실제 API처럼 오류
+            return NKONEPS_RANGE_ERROR
+        if b.startswith("1998"):
+            return ok([{"dminsttCd": "6260000", "dminsttNm": "부산광역시", "rgstDt": "1998-01-01"}])
+        return ok([])
+
+    s = FakeSession(handler)
+    rows = NaraClient("k", session=s).search_institutions(name="부산광역시")
+    assert rows == [{"dminsttCd": "6260000", "dminsttNm": "부산광역시", "rgstDt": "1998-01-01"}]
+    years = sorted(p["inqryBgnDt"][:4] for _, p in s.calls)
+    assert years[0] == "1980" and years[-1] == str(date.today().year)
+    assert all(p["inqryBgnDt"][:4] == p["inqryEndDt"][:4] for _, p in s.calls)
+
+
+# ---- 납품요구 → 수요기관 연락처 (dminsttBizno는 명세엔 없지만 실제 응답에 있음, 2026-12-08 확인) ----
+def test_institution_contacts_by_bizno_exact_code_match_only():
+    def handler(url, params):
+        assert url.endswith("UsrInfoService02/getDminsttInfo02")
+        assert params["inqryDiv"] == "3" and "inqryBgnDt" not in params
+        if params["bizno"] == "6058300337":
+            return ok([{"dminsttCd": "7180269", "dminsttNm": "성북초등학교", "telNo": "051-719-1104",
+                        "faxNo": "051-805-7536", "adrs": "부산광역시 남구"}])
+        # 같은 사업자번호를 쓰는 다른 기관만 나오면 연결하지 않는다 (추측 금지)
+        return ok([{"dminsttCd": "9999999", "dminsttNm": "다른 기관", "telNo": "02-000-0000"}])
+
+    s = FakeSession(handler)
+    rows = [{"dminsttCd": "7180269", "dminsttBizno": "6058300337"},
+            {"dminsttCd": "7180269", "dminsttBizno": "6058300337"},  # 같은 기관 → 1번만 호출
+            {"dminsttCd": "1111111", "dminsttBizno": "1234567890"},
+            {"dminsttCd": "2222222"}]  # 사업자번호 없음 → 호출 안 함
+    contacts = NaraClient("k", session=s).institution_contacts(rows, fallback_limit=0)
+    assert len(s.calls) == 2
+    assert contacts == {"7180269": {"dminsttCd": "7180269", "dminsttNm": "성북초등학교", "telNo": "051-719-1104",
+                                    "faxNo": "051-805-7536", "adrs": "부산광역시 남구"}}
+
+
+def test_add_contacts_fills_columns():
+    from narajangter.api import add_contacts
+    rows = [{"dminsttCd": "1"}, {"dminsttCd": "2"}]
+    out = add_contacts(rows, {"1": {"telNo": "051-1", "faxNo": "051-2", "adrs": "부산", "dtlAdrs": "1층"}})
+    assert out[0]["_dminsttTelNo"] == "051-1" and out[0]["_dminsttAdrs"] == "부산 1층"
+    assert out[1]["_dminsttTelNo"] == ""
+
+
+def test_institution_contacts_falls_back_to_code_search_for_parent_bizno():
+    # 실제 사례: 부산진경찰서(1811862)는 경찰청(1320000)의 사업자번호를 씀
+    def handler(url, params):
+        if params.get("inqryDiv") == "3":
+            return ok([{"dminsttCd": "1320000", "dminsttNm": "경찰청"}])
+        if params.get("dminsttCd") == "1811862" and params["inqryBgnDt"].startswith("2005"):
+            return ok([{"dminsttCd": "1811862", "dminsttNm": "부산진경찰서", "telNo": "051-000-0000"}])
+        return ok([])
+
+    s = FakeSession(handler)
+    contacts = NaraClient("k", session=s).institution_contacts(
+        [{"dminsttCd": "1811862", "dminsttBizno": "1108300902"}])
+    assert contacts["1811862"]["telNo"] == "051-000-0000"
+
+
+def test_institution_contacts_fallback_limit():
+    s = FakeSession(lambda url, params: ok([]))
+    rows = [{"dminsttCd": str(i), "dminsttBizno": str(i)} for i in range(3)]
+    assert NaraClient("k", session=s).institution_contacts(rows, fallback_limit=1) == {}
+    code_calls = {p["dminsttCd"] for _, p in s.calls if p.get("inqryDiv") == "1"}
+    assert len(code_calls) == 1
+
+
+# ---- 보안: 네트워크 오류 메시지에 인증키가 섞여 화면에 노출되면 안 된다 -----------------
+def test_network_error_message_does_not_leak_service_key(monkeypatch):
+    import requests as _requests
+    monkeypatch.setattr("narajangter.api.time.sleep", lambda s: None)
+
+    class BrokenSession:
+        def get(self, url, params=None, timeout=None):
+            raise _requests.ConnectionError(
+                f"HTTPSConnectionPool(host='apis.data.go.kr'): Max retries exceeded with url: "
+                f"/x?serviceKey={params['serviceKey']}&type=json")
+
+    with pytest.raises(ApiError) as exc:
+        NaraClient("SECRET+KEY==", session=BrokenSession())._get("https://apis.data.go.kr/x", {})
+    msg = str(exc.value)
+    assert "SECRET" not in msg and "serviceKey=" not in msg
+    assert "연결하지 못했습니다" in msg
+
+
+def test_parse_unknown_payload_does_not_echo_key_like_text():
+    with pytest.raises(ApiError) as exc:
+        _parse("<html>serviceKey=SECRET123</html>")
+    assert "SECRET123" not in str(exc.value)
+
+
+# ---- Codex 리뷰: 최신 차수 집계 (실측 2026-12-08: 차수마다 접수일이 다를 수 있고, 금액은 변경 후 총액) ----
+def _dl(no, chg, rcpt, amt, fnl, name="책상 구매"):
+    return {"dlvrReqNo": no, "dlvrReqChgOrd": chg, "dlvrReqRcptDate": rcpt, "dlvrReqAmt": amt,
+            "fnlDlvrReqYn": fnl, "dlvrReqNm": name, "dminsttCd": "1"}
+
+
+def test_fetch_delivery_completes_change_made_after_period():
+    # 실제 사례 R26TB02474590: 00차(11/02, 71,135,000, N) → 01차(11/26, 32,480,000, Y)
+    def handler(url, params):
+        if params["inqryDiv"] == "2":
+            assert params["dlvrReqNo"] == "A" and "inqryBgnDate" not in params
+            return ok([_dl("A", "00", "2026-11-02", "71135000", "N"), _dl("A", "01", "2026-11-26", "32480000", "Y")])
+        return ok([_dl("A", "00", "2026-11-02", "71135000", "N"), _dl("B", "00", "2026-11-03", "1000", "Y")])
+
+    s = FakeSession(handler)
+    client = NaraClient("k", session=s)
+    rows = client.fetch_delivery_requests(date(2026, 11, 1), date(2026, 11, 10))
+    assert sorted((r["dlvrReqNo"], r["dlvrReqChgOrd"]) for r in rows) == [("A", "00"), ("A", "01"), ("B", "00")]
+    assert sum(1 for _, p in s.calls if p["inqryDiv"] == "2") == 1  # 최종(Y)인 B는 재조회 안 함
+    assert client.unverified_changes == 0
+
+
+def test_fetch_delivery_complete_limit_reports_unverified():
+    def handler(url, params):
+        if params["inqryDiv"] == "2":
+            return ok([])
+        return ok([_dl(str(i), "00", "2026-11-02", "1", "N") for i in range(3)])
+
+    client = NaraClient("k", session=FakeSession(handler))
+    client.fetch_delivery_requests(date(2026, 11, 1), date(2026, 11, 2), complete_limit=1)
+    assert client.unverified_changes == 2
+
+
+def test_select_by_name_keeps_whole_history_when_any_change_matches():
+    from narajangter.api import select_by_name
+    rows = [_dl("A", "00", "d", "1", "N", name="책상 구매"), _dl("A", "01", "d", "2", "Y", name="사무가구 구매(변경)"),
+            _dl("B", "00", "d", "1", "Y", name="복사용지")]
+    out = select_by_name(rows, "책상")
+    assert [(r["dlvrReqNo"], r["dlvrReqChgOrd"]) for r in out] == [("A", "00"), ("A", "01")]
+
+
+# ---- 계약정보서비스: 수요기관 담당부서·담당자 ----
+def contract(code, name, tel="051-1", date_="2026-12-01", dept="회계과", **kw):
+    return {"cntrctInsttCd": code, "cntrctInsttChrgDeptNm": dept, "cntrctInsttOfclNm": name,
+            "cntrctInsttOfclTelNo": tel, "cntrctCnclsDate": date_, "cntrctNm": "계약", **kw}
+
+
+def test_institution_staff_uses_own_contracts_only_and_7_day_windows():
+    def handler(url, params):
+        if "Thng" in url and params["inqryEndDate"] == "20261207":
+            return ok([contract("6260000", "가", tel="***-****"),     # 가려진 전화 → 빈칸
+                       contract("9999999", "남"),                        # 다른 계약기관 → 제외
+                       contract("6260000", "", dept="")])                # 담당 정보 없음 → 제외
+        if "Cnstwk" in url and params["inqryEndDate"] == "20261207":
+            return ok([contract("6260000", "나", date_="2026-12-05", cntrctNm="", cnstwkNm="도로공사")])
+        return ok([])
+
+    s = FakeSession(handler)
+    rows = NaraClient("k", session=s).institution_staff("6260000", weeks=2, today=date(2026, 12, 7))
+    assert [(r["name"], r["tel"], r["cntrctNm"]) for r in rows] == [("나", "051-1", "도로공사"), ("가", "", "계약")]
+    assert {(p["inqryBgnDate"], p["inqryEndDate"]) for _, p in s.calls} == {("20261201", "20261207"),
+                                                                           ("20261124", "20261130")}
+    assert all(p["insttDivCd"] == "1" and p["insttCd"] == "6260000" for _, p in s.calls)
+    assert len(s.calls) == 2 * 3  # 2주 × 물품·공사·용역
+
+
+def test_latest_staff_stops_at_first_week_and_prefers_phone():
+    def handler(url, params):
+        if "Thng" in url and params["inqryEndDate"] == "20261207":
+            return ok([contract("1", "전화없음", tel="", date_="2026-12-06"), contract("1", "전화있음", date_="2026-12-02")])
+        return ok([])
+
+    s = FakeSession(handler)
+    staff = NaraClient("k", session=s).latest_staff(["1", "2"], weeks=3, today=date(2026, 12, 7))
+    assert staff["1"]["name"] == "전화있음" and staff["2"] == {}
+    calls_for_1 = [p for _, p in s.calls if p["insttCd"] == "1"]
+    assert len(calls_for_1) == 3  # 첫 주에 찾아서 멈춤
+    assert len([p for _, p in s.calls if p["insttCd"] == "2"]) == 3 * 3  # 못 찾으면 3주 모두
+
+
+def test_staff_summary_and_add_staff():
+    from narajangter.api import add_staff, staff_summary
+    rows = [{"dept": "A", "name": "가", "tel": "1", "date": "2026-12-05"},
+            {"dept": "A", "name": "가", "tel": "1", "date": "2026-12-01"},
+            {"dept": "B", "name": "나", "tel": "2", "date": "2026-11-30"}]
+    summary = staff_summary(rows)
+    assert [(x["name"], x["count"], x["date"]) for x in summary] == [("가", 2, "2026-12-05"), ("나", 1, "2026-11-30")]
+    out = add_staff([{"dminsttCd": "1"}, {"dminsttCd": "2"}], {"1": rows[0], "2": {}})
+    assert out[0]["_staffNm"] == "가" and out[0]["_staffDept"] == "A" and out[1]["_staffNm"] == ""
+
+
+# ---- 업체·품목 조달실적 (특정품목조달내역) ----
+import threading
+
+import requests
+
+from narajangter.api import (WILDCARD_FAILED, CallBudget, clean_number, item_params, latest_order_rows,
+                             not_final_count, validate_procurement_input)
+
+
+def prow(no, order, sno, amt="100", fnl="Y", **kw):
+    return {"cntrctDlvrReqNo": no, "cntrctDlvrReqChgOrd": order, "prdctSno": sno, "prdctAmt": amt,
+            "fnlCntrctDlvrReqChgOrdYn": fnl, **kw}
+
+
+def test_procurement_input_validation_and_item_params():
+    assert clean_number(" 123-45-67890 ") == "1234567890"
+    assert validate_procurement_input("", "") != ""
+    assert validate_procurement_input("12345", "") != ""
+    assert validate_procurement_input("", "123") != ""
+    assert validate_procurement_input("1234567890", "") == ""
+    assert validate_procurement_input("", "56101703") == ""
+    assert item_params("5610170301") == {"inqryPrdctDiv": "2", "dtilPrdctClsfcNo": "5610170301"}
+    assert item_params("56101703") == {"inqryPrdctDiv": "1", "prdctClsfcNo": "56101703"}  # 8자리는 품명번호 칸
+
+
+def test_procurement_bizno_only_uses_wildcard_and_28_day_windows():
+    s = FakeSession(lambda url, p: ok([]))
+    NaraClient("k", session=s).search_procurement(date(2026, 11, 1), date(2026, 12, 7), bizno="1234567890")
+    assert len(s.calls) == 2  # 37일 → 28일 + 9일
+    for _, p in s.calls:
+        assert p["inqryPrdctDiv"] == "1" and p["prdctClsfcNoNm"] == "%" and p["bizRegNo"] == "1234567890"
+        assert "dtilPrdctClsfcNo" not in p
+    assert [(p["inqryBgnDate"], p["inqryEndDate"]) for _, p in s.calls] == [("20261101", "20261128"),
+                                                                           ("20261129", "20261207")]
+
+
+def test_procurement_and_sends_both_conditions_in_one_query():
+    s = FakeSession(lambda url, p: ok([prow("A", "00", "1")]))
+    rows = NaraClient("k", session=s).search_procurement(date(2026, 11, 1), date(2026, 11, 7),
+                                                         bizno="1234567890", item_no="5610170301", mode="and")
+    assert len(s.calls) == 1
+    p = s.calls[0][1]
+    assert p["bizRegNo"] == "1234567890" and p["dtilPrdctClsfcNo"] == "5610170301" and "prdctClsfcNoNm" not in p
+    assert rows[0]["_검색조건"] == "업체·품목"
+
+
+def test_procurement_or_unions_and_labels_rows():
+    def handler(url, p):
+        if p.get("bizRegNo"):
+            return ok([prow("A", "00", "1"), prow("B", "00", "1")])
+        return ok([prow("B", "00", "1"), prow("C", "00", "2")])
+
+    s = FakeSession(handler)
+    rows = NaraClient("k", session=s).search_procurement(date(2026, 11, 1), date(2026, 11, 7),
+                                                         bizno="1234567890", item_no="5610170301", mode="or")
+    assert sorted("bizRegNo" in p for _, p in s.calls) == [False, True]  # 업체 1번 + 품목 1번
+    assert {r["cntrctDlvrReqNo"]: r["_검색조건"] for r in rows} == {"A": "업체", "B": "업체·품목", "C": "품목"}
+
+
+def test_procurement_wildcard_failure_gives_guidance_not_fallback():
+    s = FakeSession(lambda url, p: {"response": {"header": {"resultCode": "08", "resultMsg": "필수값 입력 에러"}}})
+    with pytest.raises(ApiError, match="품목번호"):
+        NaraClient("k", session=s).search_procurement(date(2026, 11, 1), date(2026, 11, 7), bizno="1234567890")
+    assert len(s.calls) == 1  # 다른 방법으로 자동 재조회하지 않음
+    assert WILDCARD_FAILED.startswith("업체 전체 품목 조회를 사용할 수 없습니다")
+
+
+def test_latest_order_rows_drops_items_removed_in_later_order():
+    # 실측 형태: 01차는 전체 품목을 다시 주고, 빠진 품목은 0원, 새 품목은 새 순번
+    rows = [prow("A", "00", "2", "266000", "N"), prow("A", "00", "3", "35600", "N"), prow("A", "00", "4", "53200", "N"),
+            prow("A", "01", "2", "0"), prow("A", "01", "3", "35600"), prow("A", "01", "4", "106400"),
+            prow("A", "01", "5", "266200"),
+            prow("B", "00", "1", "500", "N"), prow("B", "00", "2", "300", "N")]  # B: 기간 뒤 변경 (최신이 N)
+    latest = latest_order_rows(rows)
+    assert sum(int(r["prdctAmt"]) for r in latest if r["cntrctDlvrReqNo"] == "A") == 0 + 35600 + 106400 + 266200
+    assert {r["cntrctDlvrReqChgOrd"] for r in latest if r["cntrctDlvrReqNo"] == "A"} == {"01"}
+    # 품목이 통째로 빠진 경우: 순번별 마지막 행을 쓰면 옛 금액이 살아남음 → 차수 단위라 남지 않음
+    gone = latest_order_rows([prow("C", "00", "1", "900", "N"), prow("C", "00", "2", "100", "N"), prow("C", "01", "2", "100")])
+    assert [(r["prdctSno"], r["prdctAmt"]) for r in gone] == [("2", "100")]
+    assert not_final_count(rows) == 1
+
+
+def test_procurement_budget_counts_pages_of_later_windows():
+    # 첫 기간은 1페이지, 뒤 기간은 페이지가 많음 → 첫 기간 추정으로는 못 막는 경우
+    def handler(url, p):
+        if p["inqryBgnDate"] == "20261101":
+            return ok([prow("X", "00", "1")])
+        return ok([prow(f"{p['inqryBgnDate']}-{p['pageNo']}-{i}", "00", "1") for i in range(100)], total=10_000)
+
+    s = FakeSession(handler)
+    budget = CallBudget(10)
+    client = NaraClient("k", session=s, budget=budget)
+    rows = client.search_procurement(date(2026, 11, 1), date(2027, 2, 20), item_no="5610170301")
+    assert len(s.calls) == 10 and budget.used == 10
+    assert client.budget_exhausted and len(rows) > 1
+
+
+def test_budget_counts_retries_and_is_shared_by_parallel_requests(monkeypatch):
+    monkeypatch.setattr("narajangter.api.time.sleep", lambda s: None)
+    lock = threading.Lock()
+    state = {"n": 0}
+
+    class Flaky(FakeSession):
+        def get(self, url, params=None, timeout=None):
+            with lock:
+                state["n"] += 1
+                fail = state["n"] % 2 == 0  # 두 번에 한 번 네트워크 오류 → 재시도
+            self.calls.append((url, dict(params)))
+            if fail:
+                raise requests.ConnectionError("boom")
+            return FakeResponse(self.handler(url, params))
+
+    s = Flaky(lambda url, p: ok([prow(p["inqryBgnDate"], "00", "1")], total=1_000))
+    budget = CallBudget(25)
+    client = NaraClient("k", session=s, budget=budget)
+    client.search_procurement(date(2026, 1, 1), date(2026, 12, 31), item_no="5610170301")  # 14구간 × 여러 페이지
+    assert len(s.calls) == 25 == budget.used  # 실패한 시도도 1회로 셈, 병렬이어도 넘지 않음
+    assert client.budget_exhausted
+
+
+def test_normalize_period_handles_incomplete_range():
+    from narajangter.api import normalize_period
+    a, b = date(2026, 11, 1), date(2026, 11, 30)
+    assert normalize_period((a, b)) == (a, b)
+    assert normalize_period((a,)) == (a, a)  # 시작일만 고른 상태로 조회
+    assert normalize_period(a) == (a, a)
+    assert normalize_period(()) is None and normalize_period(None) is None  # 기간을 지운 상태
+
+
+def test_institution_contacts_marks_fallbacks_skipped_by_limit():
+    # 사업자번호로는 아무도 못 찾음 → 코드 재검색은 1곳만, 나머지 2곳은 '시도 안 함'
+    s = FakeSession(lambda url, p: ok([]))
+    client = NaraClient("k", session=s)
+    rows = [{"dminsttCd": c, "dminsttBizno": "1"} for c in ("A", "B", "C")]
+    found = client.institution_contacts(rows, fallback_limit=1)
+    assert found == {}
+    assert client.skipped_contacts == {"B", "C"}

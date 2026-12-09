@@ -43,3 +43,71 @@ def test_to_excel_sheets_and_formats():
     assert money.value == 46363636 and money.number_format == "#,##0"
     link = ws.cell(row=2, column=headers.index("상세보기") + 1)
     assert link.hyperlink.target == "https://www.g2b.go.kr/link"
+
+
+def test_delivery_table_and_latest_change_only():
+    from narajangter.tables import delivery_table, latest_change_only
+
+    rows = [
+        {"dlvrReqNo": "R1", "dlvrReqChgOrd": "00", "dlvrReqRcptDate": "2026-01-08", "dlvrReqNm": "책상",
+         "dlvrReqAmt": "30018190", "dlvrReqQty": "6316.357", "corpNm": "가업체"},
+        {"dlvrReqNo": "R1", "dlvrReqChgOrd": "01", "dlvrReqRcptDate": "2026-01-08", "dlvrReqNm": "책상",
+         "dlvrReqAmt": "31000000", "dlvrReqQty": "6400", "corpNm": "가업체"},
+        {"dlvrReqNo": "R2", "dlvrReqChgOrd": "00", "dlvrReqRcptDate": "2026-01-09", "dlvrReqNm": "의자",
+         "dlvrReqAmt": "1000", "dlvrReqQty": "1", "corpNm": "나업체"},
+    ]
+    df = delivery_table(rows)
+    assert list(df.columns)[:4] == ["납품요구접수일자", "납품요구번호", "변경차수", "납품요구건명"]
+    assert df.iloc[0]["납품요구번호"] == "R2"  # 최신 접수일이 위로
+    assert df["납품요구수량"].iloc[1] == 6316.357
+    latest = latest_change_only(df)
+    assert len(latest) == 2
+    assert latest["납품요구금액(원)"].sum() == 31001000  # R1은 01차 금액만
+
+
+def test_institutions_table_exact_match_first():
+    rows = [{"dminsttCd": "1", "dminsttNm": "(사)대한노인회 부산광역시연합회"},
+            {"dminsttCd": "2", "dminsttNm": "부산광역시 해운대구"},
+            {"dminsttCd": "3", "dminsttNm": "부산광역시"},
+            {"dminsttCd": "4", "dminsttNm": "가나 부산광역시"}]
+    df = institutions_table(rows, keyword="부산광역시")
+    assert list(df["수요기관코드"]) == ["3", "2", "1", "4"]
+
+
+def test_latest_change_only_uses_completed_history_amount():
+    from narajangter.tables import delivery_table, latest_change_only
+    rows = [{"dlvrReqNo": "A", "dlvrReqChgOrd": "00", "dlvrReqRcptDate": "2026-11-02", "dlvrReqAmt": "71135000"},
+            {"dlvrReqNo": "A", "dlvrReqChgOrd": "01", "dlvrReqRcptDate": "2026-11-26", "dlvrReqAmt": "32480000"},
+            {"dlvrReqNo": "B", "dlvrReqChgOrd": "01", "dlvrReqRcptDate": "2026-11-03", "dlvrReqAmt": "0"}]
+    latest = latest_change_only(delivery_table(rows))
+    assert latest["납품요구금액(원)"].sum() == 32480000  # A는 01차 총액, B는 취소(0원)
+
+
+def test_staff_table_and_delivery_staff_columns():
+    from narajangter.tables import delivery_table, staff_table
+    df = staff_table([{"dept": "A", "name": "가", "tel": "1", "count": 2, "date": "2026-12-01", "url": "https://x"},
+                      {"dept": "B", "name": "나", "tel": "2", "count": 5, "date": "2026-12-05", "url": ""}])
+    assert list(df["담당자"]) == ["나", "가"] and df["계약 건수"].iloc[0] == 5
+    data = to_excel({"담당자": df})
+    ws = load_workbook(io.BytesIO(data))["담당자"]
+    col = [c.value for c in ws[1]].index("계약 상세") + 1
+    assert ws.cell(row=3, column=col).hyperlink.target == "https://x"
+    d = delivery_table([{"dlvrReqNo": "R1", "_staffDept": "행정실", "_staffNm": "가", "_staffTel": "051"}])
+    assert d.iloc[0]["담당부서(최근 계약)"] == "행정실" and d.iloc[0]["담당자(최근 계약)"] == "가"
+
+
+def test_procurement_table_columns_and_order():
+    from narajangter.tables import procurement_table
+    rows = [{"cntrctDlvrReqDate": "20261110", "cntrctDlvrReqNo": "A", "cntrctDlvrReqChgOrd": "00", "prdctSno": "10",
+             "prdctAmt": "844000", "prdctQty": "4", "bizno": "1321087958", "_검색조건": "업체"},
+            {"cntrctDlvrReqDate": "20261110", "cntrctDlvrReqNo": "A", "cntrctDlvrReqChgOrd": "00", "prdctSno": "2",
+             "prdctAmt": "100", "prdctQty": "1", "bizno": "1321087958", "_검색조건": "업체"},
+            {"cntrctDlvrReqDate": "20261201", "cntrctDlvrReqNo": "B", "cntrctDlvrReqChgOrd": "00", "prdctSno": "1",
+             "prdctAmt": "5", "prdctQty": "1", "bizno": "1", "_검색조건": "품목"}]
+    df = procurement_table(rows)
+    assert list(df["계약납품요구번호"]) == ["B", "A", "A"]
+    assert list(df["물품순번"]) == ["1", "2", "10"]  # 순번은 숫자 순
+    assert df["금액(원)"].sum() == 844105 and df.iloc[0]["검색조건"] == "품목"
+    ws = load_workbook(io.BytesIO(to_excel({"조달실적": df})))["조달실적"]
+    headers = [c.value for c in ws[1]]
+    assert ws.cell(row=2, column=headers.index("업체사업자등록번호") + 1).value == "1"  # 번호는 문자열 유지
