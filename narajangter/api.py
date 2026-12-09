@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import re
 import threading
 import time
@@ -172,6 +173,9 @@ def key_id(key: str) -> str:
     return hashlib.sha256(normalize_key(key).encode()).hexdigest()[:16]
 
 
+_GENERATIONS = itertools.count(1)  # 구간 1페이지를 받을 때마다 커지는 번호 (프로세스 안에서 순서 보장)
+
+
 def _today_kst() -> date:
     return datetime.now(ZoneInfo("Asia/Seoul")).date()
 
@@ -194,6 +198,7 @@ class Window:
     truncated: bool = False
     children: list | None = None
     fetched_at: float = 0.0  # 마지막으로 받은 시각 (time.time())
+    generation: int = 0  # 1페이지를 받을 때 정해지는 세대 번호. 새로 받기(새 구간)는 더 큰 세대, 이어 받기는 같은 세대
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def key(self) -> tuple:
@@ -203,8 +208,20 @@ class Window:
         """진행 상태를 복사한 새 구간 (행 목록·자식도 복사, 잠금은 새로). 조회끼리 객체를 공유하지 않기 위해 쓴다."""
         with self.lock:
             return Window(self.label, dict(self.params), self.start, self.end, self.total, self.next_page,
-                          list(self.rows), self.done, self.truncated,
-                          None if self.children is None else [c.snapshot() for c in self.children], self.fetched_at)
+                          [dict(r) for r in self.rows], self.done, self.truncated,
+                          None if self.children is None else [c.snapshot() for c in self.children],
+                          self.fetched_at, self.generation)
+
+    def progress(self) -> tuple:
+        """같은 세대 안에서 얼마나 받았는지 (비교용): (모두 끝났는지, 받은 행 수)."""
+        leaves = leaf_windows([self])
+        return (all(w.done for w in leaves), self.row_count())
+
+    def newer_than(self, other: "Window") -> bool:
+        """저장본(other)을 이 구간으로 바꿔야 하는지: 더 새 세대이거나, 같은 세대에서 더 많이 받았을 때."""
+        if self.generation != other.generation:
+            return self.generation > other.generation
+        return self.progress() > other.progress()
 
     def fresh(self) -> "Window":
         """받은 것 없이 처음부터 받는 같은 구간."""
@@ -592,6 +609,7 @@ class NaraClient:
                 fetched += 1
                 w.fetched_at = time.time()
                 if w.next_page == 1:
+                    w.generation = next(_GENERATIONS)
                     w.total = page.total_count
                     span = (w.end - w.start).days + 1
                     if w.total > MAX_PAGES * PAGE_SIZE and span > MIN_SPLIT_DAYS:
@@ -717,9 +735,10 @@ def merge_by_key(rows: list[dict], keys: tuple[str, ...]) -> list[dict]:
     merged: dict[tuple, dict] = {}
     for r in rows:
         k = tuple(r.get(x) for x in keys)
-        if k in merged and merged[k]["_검색조건"] != r["_검색조건"]:
+        if k not in merged:
+            merged[k] = dict(r)  # 입력 행(저장된 구간의 행)은 고치지 않는다
+        elif merged[k]["_검색조건"] != r["_검색조건"]:
             merged[k]["_검색조건"] = "업체·품목"
-        merged.setdefault(k, r)
     return list(merged.values())
 
 

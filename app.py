@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hmac
 import os
+import threading
 import time
 from datetime import date, timedelta
 
@@ -234,6 +235,11 @@ def daily_counter(key: str) -> DailyCounter:
 
 
 @st.cache_resource
+def window_store_lock() -> threading.Lock:
+    return threading.Lock()
+
+
+@st.cache_resource
 def window_store() -> dict[tuple, Window]:
     """(인증키 해시, 조건, 구간) → 받은 구간. 같은 조건으로 다시 조회하면 받은 페이지는 다시 부르지 않는다."""
     return {}
@@ -247,23 +253,26 @@ def attach_stored(key: str, windows: list[Window], refresh: bool) -> list[Window
     """저장해 둔 구간이 있으면 그 **복사본**으로 이어 받는다 (조회끼리 같은 객체를 쓰지 않아, 다른 조회가
     받은 행이 이 조회의 행 상한을 넘기지 않는다). 복사본을 합쳐 상한을 넘으면 오래된 구간은 비운다."""
     store, kid, now = window_store(), key_id(key), time.time()
-    for k in [k for k, w in list(store.items()) if w.fetched_at and now - w.fetched_at > window_ttl(w)]:
-        store.pop(k, None)  # 오래된 구간 정리
-    out = []
-    for w in windows:
-        old = None if refresh else store.get((kid, *w.key()))
-        out.append(old.snapshot() if old is not None else w)
+    with window_store_lock():
+        for k in [k for k, w in store.items() if w.fetched_at and now - w.fetched_at > window_ttl(w)]:
+            store.pop(k, None)  # 오래된 구간 정리
+        out = []
+        for w in windows:
+            old = None if refresh else store.get((kid, *w.key()))
+            out.append(old.snapshot() if old is not None else w)
     return fit_rows(out, MAX_PROCUREMENT_ROWS)
 
 
 def save_stored(key: str, windows: list[Window]) -> None:
-    """이번 조회가 받은 구간을 저장소에 복사해 둔다 (저장소 쪽이 더 많이 받았으면 그대로 둔다)."""
+    """이번 조회가 받은 구간을 저장소에 복사해 둔다. 저장본이 더 새 세대이거나 같은 세대에서 더 많이 받았으면 그대로 둔다."""
     store, kid = window_store(), key_id(key)
-    for w in windows:
-        k = (kid, *w.key())
-        old = store.get(k)
-        if old is None or w.row_count() >= old.row_count() or w.fetched_at > old.fetched_at:
-            store[k] = w.snapshot()
+    with window_store_lock():  # 비교와 교체를 한 번에 (다른 세션이 사이에 끼어들지 않게)
+        for w in windows:
+            k = (kid, *w.key())
+            old = store.get(k)
+            # 새로 받은 세대가 옛 세대를 이기고, 같은 세대에서는 더 많이 받은 쪽만 남긴다
+            if old is None or w.newer_than(old):
+                store[k] = w.snapshot()
 
 
 def contacts_table(bids: pd.DataFrame) -> pd.DataFrame:

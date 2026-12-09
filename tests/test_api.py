@@ -747,3 +747,46 @@ def test_fit_rows_keeps_recent_windows_and_empties_overflow():
     assert [w.row_count() for w in fitted] == [0, 300, 300]  # 가장 오래된 구간은 비워 처음부터
     assert sum(w.row_count() for w in fitted) <= 650 and fitted[0].total is None and fitted[0].next_page == 1
     assert fitted[1] is ws[1]
+
+
+def test_merge_by_key_and_snapshot_do_not_change_stored_rows():
+    from narajangter.api import SPECIFIC_KEYS, Window, merge_by_key
+    stored = [{**prow("A", "00", "1"), "_검색조건": "업체"}]
+    other = [{**prow("A", "00", "1"), "_검색조건": "품목"}]
+    merged = merge_by_key(stored + other, SPECIFIC_KEYS)
+    assert merged[0]["_검색조건"] == "업체·품목" and stored[0]["_검색조건"] == "업체"  # 입력 행은 그대로
+    w = Window("업체", {}, date(2026, 1, 1), date(2026, 1, 28), rows=stored)
+    snap = w.snapshot()
+    snap.rows[0]["_검색조건"] = "바뀜"
+    assert w.rows[0]["_검색조건"] == "업체"  # 행 딕셔너리도 복사
+
+
+def test_store_replacement_prefers_newer_generation_then_more_progress():
+    from narajangter.api import Window
+
+    def win(gen, rows, done):
+        return Window("업체", {}, date(2026, 1, 1), date(2026, 1, 28), total=200, generation=gen,
+                      rows=[{"i": i} for i in range(rows)], done=done)
+
+    old_full, refreshed_partial = win(1, 200, True), win(2, 100, False)
+    assert refreshed_partial.newer_than(old_full)  # 새로 받은 최신 100행이 옛 200행을 이긴다
+    assert not old_full.newer_than(refreshed_partial)  # 옛 200행이 최신 결과를 덮어쓰지 못한다
+    same_done, same_partial = win(3, 200, True), win(3, 100, False)
+    assert not same_partial.newer_than(same_done)  # 같은 세대: 부분 결과가 완료본을 덮어쓰지 못한다
+    assert same_done.newer_than(same_partial)
+    assert not win(0, 0, False).newer_than(old_full)  # 아직 받지 않은 구간은 저장본을 지우지 않는다
+
+
+def test_generation_is_set_on_first_page_and_kept_by_continue():
+    s = FakeSession(_paged_handler({"20260101": 300}))
+    ws = NaraClient("k").procurement_windows(date(2026, 1, 1), date(2026, 1, 28), bizno="1234567890")
+    client = NaraClient("k", session=s)
+    client.run_windows(ws, full=False)
+    gen = ws[0].generation
+    assert gen > 0
+    snap = ws[0].snapshot()
+    client.run_windows([snap], full=True)  # 이어 받기: 같은 세대, 더 많이 받음
+    assert snap.generation == gen and snap.newer_than(ws[0])
+    fresh = ws[0].fresh()
+    client.run_windows([fresh], full=False)  # 새로 받기: 더 새 세대
+    assert fresh.generation > gen and fresh.newer_than(snap)
