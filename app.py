@@ -33,6 +33,7 @@ STAFF_HELP = ("수요기관정보 API에는 담당자가 없어, 이 기관이 �
               "계약 담당부서·담당자를 보여줍니다. 조달청이 대신 계약한 건은 포함되지 않습니다.")
 MAX_PROCUREMENT_PERIOD_DAYS = 365  # 특정품목조달내역 명세: 최대 12개월
 MAX_PROCUREMENT_CALLS = 150  # 업체·품목 조회 1번에 쓰는 실제 호출 수 상한 (쇼핑몰 API 일 1,000회를 납품요구 탭과 같이 씀)
+TOTAL_QTY_HELP = "총 수량은 물품 단위(개, EA, m 등)를 구분하지 않고 수량 숫자만 더한 값입니다."
 TRUNCATED_MSG = (f"⚠️ 결과가 너무 많아 한 기간당 최대 {MAX_PAGES * PAGE_SIZE:,}건까지만 가져왔습니다. "
                  "일부가 빠졌을 수 있으니 기간을 줄이거나 수요기관을 지정해 다시 조회하세요.")
 
@@ -159,37 +160,56 @@ def lookup_staff(key: str, rows: list[dict]) -> tuple[dict[str, dict], str]:
     return {r["dminsttCd"]: store[r["dminsttCd"]] for r in rows if r.get("dminsttCd") in store}, note
 
 
-def lookup_procurement_contacts(key: str, rows: list[dict]) -> tuple[dict[str, dict], str]:
-    """업체·품목 행의 수요기관 대표 전화·팩스. 응답에 사업자번호가 없어 납품요구 API로 먼저 찾는다(1곳 2회)."""
+def lookup_procurement_contacts(key: str, rows: list[dict], budget: CallBudget) -> tuple[dict[str, dict], str]:
+    """업체·품목 행의 수요기관 대표 전화·팩스. 응답에 사업자번호가 없어 납품요구 API로 먼저 찾는다(1곳 2회).
+
+    납품요구 API는 조달실적과 같은 쇼핑몰 서비스(하루 1,000회)라 조달실적과 같은 호출 예산(budget)을 쓴다.
+    확정 결과(사업자번호·기관 없음 포함)만 저장하고, 호출 실패는 저장하지 않아 다음에 다시 시도한다.
+    """
     store = contact_store()
     wanted = bizno_targets(rows)
     todo = {c: d for c, d in wanted.items() if c not in store}
-    note = ""
+    notes = []
     if len(todo) > MAX_STAFF_LOOKUPS:
         counts = {c: sum(r.get("dminsttCd") == c for r in rows) for c in todo}
         keep = sorted(todo, key=lambda c: -counts[c])[:MAX_STAFF_LOOKUPS]
-        note = (f"새로 찾을 수요기관이 {len(todo):,}곳이라 건수가 많은 {MAX_STAFF_LOOKUPS}곳만 대표 전화·팩스를 찾았습니다. "
-                "나머지는 같은 조건으로 한 번 더 조회하면 이어서 찾습니다.")
+        notes.append(f"새로 찾을 수요기관이 {len(todo):,}곳이라 건수가 많은 {MAX_STAFF_LOOKUPS}곳만 대표 전화·팩스를 찾았습니다. "
+                     "나머지는 같은 조건으로 한 번 더 조회하면 이어서 찾습니다.")
         todo = {c: todo[c] for c in keep}
     if todo:
-        try:
-            client = NaraClient(key)
-            biznos = client.institution_biznos(todo)
-            pairs = [{"dminsttCd": c, "dminsttBizno": b} for c, b in biznos.items() if b]
-            found = client.institution_contacts(pairs, fallback_limit=0) if pairs else {}
-            for c in biznos:  # 사업자번호를 못 찾은 기관도 '없음'으로 저장 (코드 재검색은 1곳 약 47회라 하지 않음)
-                store[c] = found.get(c, {})
-        except ApiError as e:
-            note = f"수요기관 대표 전화·팩스는 가져오지 못했습니다: {e}"
-    return {c: store[c] for c in wanted if c in store}, note
+        client = NaraClient(key, budget=budget)
+        biznos = client.institution_biznos(todo)
+        for c, b in biznos.items():
+            if not b:  # 그날 그 기관 납품요구에 사업자번호가 없음 → 확정 '없음' (코드 재검색은 1곳 약 47회라 하지 않음)
+                store[c] = {}
+        pairs = [{"dminsttCd": c, "dminsttBizno": b} for c, b in biznos.items() if b]
+        if pairs:
+            try:  # 사용자정보 API는 다른 서비스(하루 한도 별도)라 예산 밖
+                found = NaraClient(key).institution_contacts(pairs, fallback_limit=0)
+                for p in pairs:
+                    store[p["dminsttCd"]] = found.get(p["dminsttCd"], {})
+            except ApiError as e:
+                notes.append(f"수요기관 대표 전화·팩스를 가져오지 못했습니다: {e}")
+        if client.failed_biznos:
+            why = (f"조달실적과 같이 쓰는 호출 상한({MAX_PROCUREMENT_CALLS}회)에 도달해" if client.budget_exhausted
+                   else "일시적인 오류로")
+            notes.append(f"{len(client.failed_biznos):,}곳은 {why} 대표 전화·팩스를 찾지 못했습니다. "
+                         "다시 조회하거나 행을 클릭해 '이 기관 담당자·전화 찾기'를 누르면 이어서 찾습니다.")
+    return {c: store[c] for c in wanted if c in store}, " ".join(notes)
 
 
-def enrich_procurement(key: str, rows: list[dict]) -> tuple[list[dict], list[str]]:
-    """행에 수요기관 담당자(최근 계약)와 대표 전화·팩스를 붙인다. 반환값: (행, 안내문)"""
+def enrich_procurement(key: str, rows: list[dict], budget: CallBudget) -> tuple[list[dict], list[str]]:
+    """행에 수요기관 담당자(최근 계약)와 대표 전화·팩스를 붙인다. 찾은 것은 실패와 상관없이 붙인다.
+    반환값: (행, 안내문)"""
     staff, staff_note = lookup_staff(key, rows)
-    contacts, contact_note = lookup_procurement_contacts(key, rows)
+    contacts, contact_note = lookup_procurement_contacts(key, rows, budget)
     rows = fill_contacts(fill_staff(rows, staff), contacts)
     return rows, [n for n in (staff_note, contact_note) if n]
+
+
+def procurement_budget() -> CallBudget:
+    """이번 조회 결과에 남은 쇼핑몰 API 호출 예산 (조달실적 + 대표번호용 납품요구 조회 합계 150회)."""
+    return CallBudget(max(MAX_PROCUREMENT_CALLS - st.session_state.get("proc_used", 0), 0))
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -483,9 +503,14 @@ def procurement_tab(key: str) -> None:
                     stale = not_final_count(rows)
                     if stale:
                         notes.append(f"{stale:,}건은 조회 기간 뒤에 변경이 있어, 금액이 현재 최종 금액과 다를 수 있습니다.")
+                    st.session_state["proc_used"] = used
+                    st.session_state["proc_detail_notes"] = {}
                     if with_staff and rows:
-                        rows, more = enrich_procurement(key, rows)
+                        budget = procurement_budget()
+                        rows, more = enrich_procurement(key, rows, budget)
                         notes += more
+                        used += budget.used
+                        st.session_state["proc_used"] = used
                     st.session_state["proc_rows"] = rows
                     st.session_state["proc_run"] = st.session_state.get("proc_run", 0) + 1
                     st.session_state["proc_notes"] = notes
@@ -521,6 +546,7 @@ def procurement_tab(key: str) -> None:
     summary = procurement_summary(items)
     st.write(f"**{len(summary):,}건**  ·  행을 클릭하면 아래에 수요기관정보와 요청물품목록이 나옵니다.")
     money = {c: st.column_config.NumberColumn(format="localized") for c in ("단가(원)", "금액(원)", "증감금액(원)", "수량", "물품 수")}
+    money["총 수량"] = st.column_config.NumberColumn(format="localized", help=TOTAL_QTY_HELP)
     event = st.dataframe(summary, use_container_width=True, hide_index=True, on_select="rerun",
                          selection_mode="single-row", key=f"proc_pick_{st.session_state.get('proc_run', 0)}_{only_latest}", column_config=money)
     picked = event.selection.rows if event and event.selection else []
@@ -529,7 +555,8 @@ def procurement_tab(key: str) -> None:
 
     cond = pd.DataFrame([{**st.session_state.get("proc_cond", {}),
                           "표시 기준": ("조회 기간 안 최신 차수만 (금액 합계 기준과 같음)" if only_latest
-                                    else "전체 변경 이력 (이전 차수 포함, 행을 더하면 중복 집계됨)")}])
+                                    else "전체 변경 이력 (이전 차수 포함, 행을 더하면 중복 집계됨)"),
+                          "총 수량": TOTAL_QTY_HELP}])
     st.download_button("📥 엑셀 다운로드", to_excel({"조달실적(건별)": summary, "요청물품목록": items, "조회조건": cond}),
                        file_name="업체품목_조달실적.xlsx", type="primary")
 
@@ -546,16 +573,17 @@ def procurement_detail(key: str, items: pd.DataFrame, row: pd.Series, money: dic
         calls = STAFF_WEEKS_BULK * len(CONTRACT_OPERATIONS) + 2
         if st.button(f"이 기관 담당자·전화 찾기 (API 최대 {calls}회)", key=f"proc_staff_{code}"):
             rows = st.session_state["proc_rows"]
+            budget = procurement_budget()
             with st.spinner("최근 계약과 수요기관 정보에서 찾는 중…"):
-                filled, notes = enrich_procurement(key, [r for r in rows if r.get("dminsttCd") == code])
-            if notes:
-                for n in notes:
-                    st.warning(n)
-            else:
-                # 목록·엑셀에도 반영 (같은 기관의 다른 건 포함, 다른 기관 행은 그대로)
-                it = iter(filled)
-                st.session_state["proc_rows"] = [next(it) if r.get("dminsttCd") == code else r for r in rows]
-                st.rerun()
+                filled, notes = enrich_procurement(key, [r for r in rows if r.get("dminsttCd") == code], budget)
+            st.session_state["proc_used"] = st.session_state.get("proc_used", 0) + budget.used
+            # 찾은 것은 실패와 상관없이 목록·엑셀에 반영 (같은 기관의 다른 건 포함, 다른 기관 행은 그대로)
+            it = iter(filled)
+            st.session_state["proc_rows"] = [next(it) if r.get("dminsttCd") == code else r for r in rows]
+            st.session_state["proc_detail_notes"] = {code: notes}  # rerun 뒤에도 안내가 보이게
+            st.rerun()
+    for n in st.session_state.get("proc_detail_notes", {}).get(code, []):
+        st.warning(n)
     tel, fax = row.get("담당자 전화", ""), row.get("담당자 팩스", "")
     if not tel and row.get("수요기관 대표전화"):
         tel = f"{row['수요기관 대표전화']} (기관 대표번호)"

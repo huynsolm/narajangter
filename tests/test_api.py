@@ -567,3 +567,24 @@ def test_institution_biznos_uses_one_delivery_call_per_institution():
     assert sorted(out.items()) == [("Z1", "7618200362"), ("Z2", "")]
     assert len(s.calls) == 2
     assert all(p["inqryBgnDate"] == p["inqryEndDate"] and "getDlvrReqInfoList" in u for u, p in s.calls)
+
+
+def test_institution_biznos_failure_is_not_recorded_as_missing_and_respects_budget():
+    from narajangter.api import CallBudget
+
+    def handler(url, p):
+        if p["dminsttCd"] == "ERR":
+            return {"response": {"header": {"resultCode": "99", "resultMsg": "오류"}}}
+        return ok([{"dminsttCd": p["dminsttCd"], "dminsttBizno": "1" * 10}] if p["dminsttCd"] == "Z1" else [])
+
+    client = NaraClient("k", session=FakeSession(handler))
+    out = client.institution_biznos({"Z1": "20261207", "Z2": "20261207", "ERR": "20261207"})
+    assert out == {"Z1": "1111111111", "Z2": ""}  # Z2는 확정 '없음', ERR은 빠짐
+    assert client.failed_biznos == {"ERR"} and not client.budget_exhausted
+
+    budget = CallBudget(1)  # 조달실적과 같이 쓰는 예산이 1회만 남음
+    s = FakeSession(handler)
+    client = NaraClient("k", session=s, budget=budget)
+    out = client.institution_biznos({"Z1": "20261207", "Z2": "20261207"})
+    assert len(s.calls) == 1 and budget.used == 1 and len(out) == 1
+    assert client.budget_exhausted and len(client.failed_biznos) == 1

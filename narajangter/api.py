@@ -297,21 +297,32 @@ class NaraClient:
         return found
 
     def institution_biznos(self, targets: dict[str, str]) -> dict[str, str]:
-        """{수요기관코드: 날짜(YYYYMMDD)} → {수요기관코드: 사업자등록번호}. 못 찾으면 빈 문자열.
+        """{수요기관코드: 날짜(YYYYMMDD)} → {수요기관코드: 사업자등록번호}.
+
+        응답에 없으면 빈 문자열(확정적으로 '없음'). 호출이 실패한 기관(오류·호출 상한)은 결과에서 빠지고
+        failed_biznos에 들어간다 → 화면은 '없음'으로 저장하지 않고 다음에 다시 시도한다.
 
         특정품목조달내역 응답에는 수요기관 사업자번호가 없다(실측). 같은 기관·같은 날짜의 납품요구
         (납품요구 API, 1곳 1회)에는 dminsttBizno가 있으므로 그것을 쓴다. 이 번호로 사용자정보 API를
         1회 더 부르면 수요기관 대표 전화·팩스를 얻는다(코드 재검색 약 47회 대신 2회).
         """
-        def one(item: tuple[str, str]) -> tuple[str, str]:
+        def one(item: tuple[str, str]) -> tuple[str, str | None]:
             code, day = item
-            page = self._get(DELIVERY_URL, {"inqryDiv": "1", "inqryBgnDate": day, "inqryEndDate": day,
-                                            "dminsttCd": code, "pageNo": 1, "numOfRows": 10})
+            try:
+                page = self._get(DELIVERY_URL, {"inqryDiv": "1", "inqryBgnDate": day, "inqryEndDate": day,
+                                                "dminsttCd": code, "pageNo": 1, "numOfRows": 10})
+            except BudgetExhausted:
+                self.budget_exhausted = True
+                return code, None
+            except ApiError:
+                return code, None
             return code, next((i["dminsttBizno"] for i in page.items
                                if i.get("dminsttCd") == code and i.get("dminsttBizno")), "")
 
         with ThreadPoolExecutor(max_workers=PARALLEL_REQUESTS) as pool:
-            return dict(pool.map(one, targets.items()))
+            results = list(pool.map(one, targets.items()))
+        self.failed_biznos = {code for code, bizno in results if bizno is None}
+        return {code: bizno for code, bizno in results if bizno is not None}
 
     # ---- 계약 담당자 (계약정보서비스) -------------------------------------------------
     def institution_staff(self, code: str, weeks: int, today: date | None = None,
