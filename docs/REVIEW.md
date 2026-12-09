@@ -6,6 +6,7 @@
 - 실행: `pip install -r requirements-dev.txt && pytest -q` → 현재 **56 passed**
 - **업체·품목 조달실적 탭**: 설계·실측·1차 검수 반영은 `docs/PROPOSAL-corp-product-search.md` 0절
 - **업체·품목 건별 요약·수요기관정보·요청물품목록**: `docs/REVIEW-procurement-summary.md`
+- **업체·품목 대표 전화·팩스·총 수량**: `docs/REVIEW-procurement-contacts.md`
 
 ## 1. 기능 요약
 
