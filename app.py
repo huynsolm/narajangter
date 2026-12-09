@@ -741,13 +741,13 @@ def procurement_detail(key: str, items: pd.DataFrame, row: pd.Series, money: dic
             for col, (label, value) in zip(cols, pairs[i:i + 2]):
                 col.markdown(f"**{label}**  \n{md_text(value)}")
     if looked_up and not row.get("담당자"):
-        st.caption("납품요구를 넣은 기관 담당자(사이트 '수요기관정보'의 담당자)는 나라장터 OpenAPI에서 제공하지 않습니다. "
+        st.caption("현재 앱에서 사용하는 API로는 납품요구를 넣은 기관 담당자(사이트 '수요기관정보'의 담당자)를 확인할 수 없습니다. "
                    f"이 기관이 최근 {STAFF_WEEKS_BULK}주 동안 직접 맺은 계약도 없어 담당자를 찾지 못했습니다. "
                    "담당자 이름은 나라장터 사이트의 납품요구 상세 화면에서 확인하세요. "
                    "'(기관 대표번호)'가 붙은 전화·팩스는 기관 대표번호입니다.")
     else:
         date_note = f" (확인 계약일 {row['담당자 확인 계약일']})" if row.get("담당자 확인 계약일") else ""
-        st.caption(STAFF_HELP + date_note + " 납품요구를 넣은 담당자와 다를 수 있습니다(납품요구 담당자는 OpenAPI에서 제공하지 않음). "
+        st.caption(STAFF_HELP + date_note + " 납품요구를 넣은 담당자와 다를 수 있습니다(현재 앱에서 사용하는 API로는 납품요구 담당자를 확인할 수 없음). "
                    "담당자 번호가 비어 있으면 수요기관 대표번호를 대신 보여줍니다.")
     detail = procurement_items(items, row["계약납품요구번호"], row["변경차수"])
     st.markdown(f"##### 📦 요청물품목록 ({len(detail):,}개)")
