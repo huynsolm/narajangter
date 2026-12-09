@@ -546,3 +546,24 @@ def test_institution_contacts_marks_fallbacks_skipped_by_limit():
     found = client.institution_contacts(rows, fallback_limit=1)
     assert found == {}
     assert client.skipped_contacts == {"B", "C"}
+
+
+def test_bizno_targets_and_fill_contacts():
+    from narajangter.api import bizno_targets, fill_contacts
+    rows = [{"dminsttCd": "A", "cntrctDlvrReqDate": "20261201", "cntrctDlvrDivNm": "계약"},
+            {"dminsttCd": "A", "cntrctDlvrReqDate": "2026-12-07", "cntrctDlvrDivNm": "납품요구"},
+            {"dminsttCd": "B", "cntrctDlvrReqDate": ""}, {"dminsttCd": "", "cntrctDlvrReqDate": "20261201"}]
+    assert bizno_targets(rows) == {"A": "20261207"}  # 납품요구 행의 날짜 우선, 날짜 없는 기관은 제외
+    out = fill_contacts([{"dminsttCd": "A"}, {"dminsttCd": "B", "_dminsttTelNo": "기존"}],
+                        {"A": {"telNo": "02-385-5600", "faxNo": "02-351-2209"}})
+    assert out[0]["_dminsttTelNo"] == "02-385-5600" and out[0]["_dminsttFaxNo"] == "02-351-2209"
+    assert out[1] == {"dminsttCd": "B", "_dminsttTelNo": "기존"}
+
+
+def test_institution_biznos_uses_one_delivery_call_per_institution():
+    data = {"Z1": [{"dminsttCd": "Z1", "dminsttBizno": "7618200362"}], "Z2": []}
+    s = FakeSession(lambda url, p: ok(data[p["dminsttCd"]]))
+    out = NaraClient("k", session=s).institution_biznos({"Z1": "20261207", "Z2": "20261201"})
+    assert sorted(out.items()) == [("Z1", "7618200362"), ("Z2", "")]
+    assert len(s.calls) == 2
+    assert all(p["inqryBgnDate"] == p["inqryEndDate"] and "getDlvrReqInfoList" in u for u, p in s.calls)

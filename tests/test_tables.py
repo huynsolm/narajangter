@@ -119,8 +119,8 @@ def test_procurement_summary_groups_items_per_request_and_detail():
             "cntrctDlvrReqNm": "관급자재 구입", "dminsttNm": "경상남도 남해군", "dminsttCd": "C1",
             "_staffDept": "재무과", "_staffNm": "박성민", "_staffTel": "055", "_staffFax": "056",
             "_staffDate": "2026-11-20", "corpNm": "삼명테크"}
-    rows = [{**base, "prdctSno": str(i), "prdctClsfcNoNm": "난방용전열관", "prdctAmt": "100", "_검색조건": "업체·품목"}
-            for i in range(1, 9)]
+    rows = [{**base, "prdctSno": str(i), "prdctClsfcNoNm": "난방용전열관", "prdctAmt": "100", "prdctQty": str(i),
+             "_검색조건": "업체·품목"} for i in range(1, 9)]
     rows += [{**base, "cntrctDlvrReqNo": "R2", "prdctSno": "1", "prdctClsfcNoNm": "책상", "prdctAmt": "5",
               "_검색조건": "업체"},
              {**base, "cntrctDlvrReqNo": "R2", "prdctSno": "2", "prdctClsfcNoNm": "의자", "prdctAmt": "7",
@@ -130,6 +130,7 @@ def test_procurement_summary_groups_items_per_request_and_detail():
     assert list(summary["계약납품요구번호"]) == ["R1", "R2"]
     r1 = summary.iloc[0]
     assert r1["대표품명"] == "난방용전열관 외 7건" and r1["물품 수"] == 8 and r1["금액(원)"] == 800
+    assert r1["총 수량"] == 36  # 1+2+…+8
     assert (r1["담당부서"], r1["담당자"], r1["담당자 전화"], r1["담당자 팩스"]) == ("재무과", "박성민", "055", "056")
     assert r1["담당자 확인 계약일"] == "2026-11-20"  # 요약에서 확인 계약일이 빠지지 않는다
     assert summary.iloc[1]["검색조건"] == "업체·품목" and summary.iloc[1]["대표품명"] == "책상 외 1건"
@@ -137,3 +138,11 @@ def test_procurement_summary_groups_items_per_request_and_detail():
     assert len(detail) == 8 and list(detail["물품순번"]) == [str(i) for i in range(1, 9)]
     assert "수요기관" not in detail.columns
     assert procurement_summary(procurement_table([])).empty
+
+
+def test_md_text_escapes_markdown_so_values_do_not_become_headings():
+    from narajangter.tables import md_text
+    assert md_text("") == "—" and md_text(None) == "—"
+    assert md_text("-") == "\\-"  # 단독 '-'가 앞 줄을 큰 제목으로 만들지 않게
+    assert md_text("02-385-5600") == "02\\-385\\-5600"
+    assert md_text("*이정우*") == "\\*이정우\\*"

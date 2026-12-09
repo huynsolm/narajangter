@@ -14,11 +14,11 @@ import streamlit as st
 
 from narajangter.api import (BID_OPERATIONS, CONTRACT_OPERATIONS, MAX_BID_DAYS, MAX_DELIVERY_DAYS, MAX_PAGES,
                              MAX_SPECIFIC_DAYS, PAGE_SIZE, ApiError, CallBudget, NaraClient, add_contacts, add_staff,
-                             clean_number, fill_staff, latest_order_rows, normalize_period, not_final_count, select_by_name,
+                             bizno_targets, clean_number, fill_contacts, fill_staff, latest_order_rows, normalize_period, not_final_count, select_by_name,
                              split_periods,
                              staff_summary, unique_institution_count, validate_procurement_input)
 from narajangter.tables import (bids_table, delivery_table, institutions_table, latest_change_only,
-                                procurement_items, procurement_summary, procurement_table, staff_table,
+                                md_text, procurement_items, procurement_summary, procurement_table, staff_table,
                                 to_excel)
 
 st.set_page_config(page_title="나라장터 수요기관 조회", page_icon="🏛️", layout="wide")
@@ -157,6 +157,39 @@ def lookup_staff(key: str, rows: list[dict]) -> tuple[dict[str, dict], str]:
         except ApiError as e:
             note = f"수요기관 담당자는 가져오지 못했습니다(계약정보 API 활용신청 확인): {e}"
     return {r["dminsttCd"]: store[r["dminsttCd"]] for r in rows if r.get("dminsttCd") in store}, note
+
+
+def lookup_procurement_contacts(key: str, rows: list[dict]) -> tuple[dict[str, dict], str]:
+    """업체·품목 행의 수요기관 대표 전화·팩스. 응답에 사업자번호가 없어 납품요구 API로 먼저 찾는다(1곳 2회)."""
+    store = contact_store()
+    wanted = bizno_targets(rows)
+    todo = {c: d for c, d in wanted.items() if c not in store}
+    note = ""
+    if len(todo) > MAX_STAFF_LOOKUPS:
+        counts = {c: sum(r.get("dminsttCd") == c for r in rows) for c in todo}
+        keep = sorted(todo, key=lambda c: -counts[c])[:MAX_STAFF_LOOKUPS]
+        note = (f"새로 찾을 수요기관이 {len(todo):,}곳이라 건수가 많은 {MAX_STAFF_LOOKUPS}곳만 대표 전화·팩스를 찾았습니다. "
+                "나머지는 같은 조건으로 한 번 더 조회하면 이어서 찾습니다.")
+        todo = {c: todo[c] for c in keep}
+    if todo:
+        try:
+            client = NaraClient(key)
+            biznos = client.institution_biznos(todo)
+            pairs = [{"dminsttCd": c, "dminsttBizno": b} for c, b in biznos.items() if b]
+            found = client.institution_contacts(pairs, fallback_limit=0) if pairs else {}
+            for c in biznos:  # 사업자번호를 못 찾은 기관도 '없음'으로 저장 (코드 재검색은 1곳 약 47회라 하지 않음)
+                store[c] = found.get(c, {})
+        except ApiError as e:
+            note = f"수요기관 대표 전화·팩스는 가져오지 못했습니다: {e}"
+    return {c: store[c] for c in wanted if c in store}, note
+
+
+def enrich_procurement(key: str, rows: list[dict]) -> tuple[list[dict], list[str]]:
+    """행에 수요기관 담당자(최근 계약)와 대표 전화·팩스를 붙인다. 반환값: (행, 안내문)"""
+    staff, staff_note = lookup_staff(key, rows)
+    contacts, contact_note = lookup_procurement_contacts(key, rows)
+    rows = fill_contacts(fill_staff(rows, staff), contacts)
+    return rows, [n for n in (staff_note, contact_note) if n]
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -417,11 +450,10 @@ def procurement_tab(key: str) -> None:
         period = c3.date_input("계약·납품요구 기간", value=(yesterday - timedelta(days=29), yesterday),
                                max_value=today, format="YYYY-MM-DD", key="proc_period")
         name = c4.text_input("수요기관명 (선택)", key="proc_name")
-        with_staff = st.checkbox("수요기관 담당부서·담당자·전화·팩스 함께 찾기 (최근 계약 기준)", value=True,
-                                 key="proc_staff",
-                                 help=STAFF_HELP + f" 수요기관 1곳당 계약정보 API를 최대 {STAFF_WEEKS_BULK * len(CONTRACT_OPERATIONS)}번 "
-                                 f"호출합니다(최근 {STAFF_WEEKS_BULK}주, 한 번에 최대 {MAX_STAFF_LOOKUPS}곳). "
-                                 "조달실적 호출 수(150회)와는 따로 셉니다.")
+        with_staff = st.checkbox("수요기관 담당부서·담당자·전화·팩스 함께 찾기", value=True, key="proc_staff",
+                                 help=STAFF_HELP + f" 수요기관 1곳당 계약정보 API 최대 {STAFF_WEEKS_BULK * len(CONTRACT_OPERATIONS)}회"
+                                 f"(최근 {STAFF_WEEKS_BULK}주)와, 대표 전화·팩스용으로 납품요구 API 1회 + 사용자정보 API 1회를 "
+                                 f"더 씁니다. 한 번에 최대 {MAX_STAFF_LOOKUPS}곳. 조달실적 호출 수(150회)와는 따로 셉니다.")
         mode_label = st.radio("둘 다 입력했을 때", ["이 업체의 이 품목만 (AND)", "업체 또는 품목에 해당하는 전체 실적 (OR)"],
                               horizontal=True, help="하나만 입력하면 이 선택은 쓰지 않습니다.")
         submitted = st.form_submit_button("🔍 조회", type="primary")
@@ -452,10 +484,8 @@ def procurement_tab(key: str) -> None:
                     if stale:
                         notes.append(f"{stale:,}건은 조회 기간 뒤에 변경이 있어, 금액이 현재 최종 금액과 다를 수 있습니다.")
                     if with_staff and rows:
-                        staff, staff_note = lookup_staff(key, rows)
-                        rows = add_staff(rows, staff)
-                        if staff_note:
-                            notes.append(staff_note)
+                        rows, more = enrich_procurement(key, rows)
+                        notes += more
                     st.session_state["proc_rows"] = rows
                     st.session_state["proc_run"] = st.session_state.get("proc_run", 0) + 1
                     st.session_state["proc_notes"] = notes
@@ -511,34 +541,40 @@ def procurement_detail(key: str, items: pd.DataFrame, row: pd.Series, money: dic
                f"{row['업체명']} ({row['업체사업자등록번호']})")
     st.markdown("##### 🏛️ 수요기관정보")
     code = str(row.get("수요기관코드", ""))
-    staff = {"dept": row.get("담당부서", ""), "name": row.get("담당자", ""), "tel": row.get("담당자 전화", ""),
-             "fax": row.get("담당자 팩스", ""), "date": row.get("담당자 확인 계약일", "")}
-    if not any(staff[k] for k in ("dept", "name", "tel")):
-        staff = staff_store().get(code, staff) or staff
-    if code and code not in staff_store() and not staff.get("name"):
-        calls = STAFF_WEEKS_BULK * len(CONTRACT_OPERATIONS)
-        if st.button(f"이 기관 담당자 찾기 (계약정보 API 최대 {calls}회)", key=f"proc_staff_{code}"):
-            with st.spinner("최근 계약에서 담당자를 찾는 중…"):
-                found, note = lookup_staff(key, [{"dminsttCd": code}])
-            if note:
-                st.warning(note)
-            elif code in found:
-                # 목록·엑셀에도 반영 (같은 기관의 다른 건 포함)
-                st.session_state["proc_rows"] = fill_staff(st.session_state["proc_rows"], found)
+    looked_up = code in staff_store() and code in contact_store()
+    if code and not looked_up:
+        calls = STAFF_WEEKS_BULK * len(CONTRACT_OPERATIONS) + 2
+        if st.button(f"이 기관 담당자·전화 찾기 (API 최대 {calls}회)", key=f"proc_staff_{code}"):
+            rows = st.session_state["proc_rows"]
+            with st.spinner("최근 계약과 수요기관 정보에서 찾는 중…"):
+                filled, notes = enrich_procurement(key, [r for r in rows if r.get("dminsttCd") == code])
+            if notes:
+                for n in notes:
+                    st.warning(n)
+            else:
+                # 목록·엑셀에도 반영 (같은 기관의 다른 건 포함, 다른 기관 행은 그대로)
+                it = iter(filled)
+                st.session_state["proc_rows"] = [next(it) if r.get("dminsttCd") == code else r for r in rows]
                 st.rerun()
+    tel, fax = row.get("담당자 전화", ""), row.get("담당자 팩스", "")
+    if not tel and row.get("수요기관 대표전화"):
+        tel = f"{row['수요기관 대표전화']} (기관 대표번호)"
+    if not fax and row.get("수요기관 대표팩스"):
+        fax = f"{row['수요기관 대표팩스']} (기관 대표번호)"
     pairs = [("기관명", row["수요기관"]), ("수요기관구분", row.get("수요기관구분", "")),
-             ("담당부서명", staff.get("dept", "")), ("담당자성명", staff.get("name", "")),
-             ("담당자전화번호", staff.get("tel", "")), ("담당자 FAX", staff.get("fax", ""))]
+             ("담당부서명", row.get("담당부서", "")), ("담당자성명", row.get("담당자", "")),
+             ("담당자전화번호", tel), ("담당자 FAX", fax)]
     with st.container(border=True):
         for i in range(0, len(pairs), 2):
             cols = st.columns(2)
             for col, (label, value) in zip(cols, pairs[i:i + 2]):
-                col.markdown(f"**{label}**  \n{value or '-'}")
-    if code in staff_store() and not staff_store()[code]:
+                col.markdown(f"**{label}**  \n{md_text(value)}")
+    if looked_up and not row.get("담당자"):
         st.caption(f"최근 {STAFF_WEEKS_BULK}주 동안 이 기관이 직접 맺은 계약이 없어 담당자를 찾지 못했습니다. "
                    "'수요기관 찾기' 탭에서 더 긴 기간으로 찾아볼 수 있습니다.")
     else:
-        st.caption(STAFF_HELP + (f" (확인 계약일 {staff['date']})" if staff.get("date") else ""))
+        date_note = f" (확인 계약일 {row['담당자 확인 계약일']})" if row.get("담당자 확인 계약일") else ""
+        st.caption(STAFF_HELP + date_note + " 담당자 번호가 비어 있으면 수요기관 대표번호를 대신 보여줍니다.")
     detail = procurement_items(items, row["계약납품요구번호"], row["변경차수"])
     st.markdown(f"##### 📦 요청물품목록 ({len(detail):,}개)")
     st.dataframe(detail, use_container_width=True, hide_index=True, column_config=money)

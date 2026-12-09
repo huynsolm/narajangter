@@ -296,6 +296,23 @@ class NaraClient:
                 found[code] = info
         return found
 
+    def institution_biznos(self, targets: dict[str, str]) -> dict[str, str]:
+        """{수요기관코드: 날짜(YYYYMMDD)} → {수요기관코드: 사업자등록번호}. 못 찾으면 빈 문자열.
+
+        특정품목조달내역 응답에는 수요기관 사업자번호가 없다(실측). 같은 기관·같은 날짜의 납품요구
+        (납품요구 API, 1곳 1회)에는 dminsttBizno가 있으므로 그것을 쓴다. 이 번호로 사용자정보 API를
+        1회 더 부르면 수요기관 대표 전화·팩스를 얻는다(코드 재검색 약 47회 대신 2회).
+        """
+        def one(item: tuple[str, str]) -> tuple[str, str]:
+            code, day = item
+            page = self._get(DELIVERY_URL, {"inqryDiv": "1", "inqryBgnDate": day, "inqryEndDate": day,
+                                            "dminsttCd": code, "pageNo": 1, "numOfRows": 10})
+            return code, next((i["dminsttBizno"] for i in page.items
+                               if i.get("dminsttCd") == code and i.get("dminsttBizno")), "")
+
+        with ThreadPoolExecutor(max_workers=PARALLEL_REQUESTS) as pool:
+            return dict(pool.map(one, targets.items()))
+
     # ---- 계약 담당자 (계약정보서비스) -------------------------------------------------
     def institution_staff(self, code: str, weeks: int, today: date | None = None,
                           stop_at_first: bool = False) -> list[dict]:
@@ -515,6 +532,21 @@ def add_contacts(rows: list[dict], contacts: dict[str, dict]) -> list[dict]:
         out.append({**r, "_dminsttTelNo": info.get("telNo", ""), "_dminsttFaxNo": info.get("faxNo", ""),
                     "_dminsttAdrs": adrs})
     return out
+
+
+def bizno_targets(rows: list[dict]) -> dict[str, str]:
+    """수요기관코드마다 사업자번호를 찾을 날짜(YYYYMMDD). 납품요구 행의 날짜를 우선한다."""
+    out: dict[str, str] = {}
+    for r in sorted(rows, key=lambda r: r.get("cntrctDlvrDivNm") != "납품요구"):
+        code, day = r.get("dminsttCd"), re.sub(r"\D", "", str(r.get("cntrctDlvrReqDate", "")))
+        if code and len(day) == 8:
+            out.setdefault(code, day)
+    return out
+
+
+def fill_contacts(rows: list[dict], contacts: dict[str, dict]) -> list[dict]:
+    """contacts에 있는 수요기관의 행에만 대표 전화·팩스·주소를 붙인다."""
+    return [add_contacts([r], contacts)[0] if r.get("dminsttCd") in contacts else r for r in rows]
 
 
 def fill_staff(rows: list[dict], staff: dict[str, dict]) -> list[dict]:
