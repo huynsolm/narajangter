@@ -14,11 +14,12 @@ import streamlit as st
 
 from narajangter.api import (BID_OPERATIONS, CONTRACT_OPERATIONS, MAX_BID_DAYS, MAX_DELIVERY_DAYS, MAX_PAGES,
                              MAX_SPECIFIC_DAYS, PAGE_SIZE, ApiError, CallBudget, NaraClient, add_contacts, add_staff,
-                             clean_number, latest_order_rows, normalize_period, not_final_count, select_by_name,
+                             clean_number, fill_staff, latest_order_rows, normalize_period, not_final_count, select_by_name,
                              split_periods,
                              staff_summary, unique_institution_count, validate_procurement_input)
 from narajangter.tables import (bids_table, delivery_table, institutions_table, latest_change_only,
-                                procurement_table, staff_table, to_excel)
+                                procurement_items, procurement_summary, procurement_table, staff_table,
+                                to_excel)
 
 st.set_page_config(page_title="나라장터 수요기관 조회", page_icon="🏛️", layout="wide")
 
@@ -416,6 +417,11 @@ def procurement_tab(key: str) -> None:
         period = c3.date_input("계약·납품요구 기간", value=(yesterday - timedelta(days=29), yesterday),
                                max_value=today, format="YYYY-MM-DD", key="proc_period")
         name = c4.text_input("수요기관명 (선택)", key="proc_name")
+        with_staff = st.checkbox("수요기관 담당부서·담당자·전화·팩스 함께 찾기 (최근 계약 기준)", value=True,
+                                 key="proc_staff",
+                                 help=STAFF_HELP + f" 수요기관 1곳당 계약정보 API를 최대 {STAFF_WEEKS_BULK * len(CONTRACT_OPERATIONS)}번 "
+                                 f"호출합니다(최근 {STAFF_WEEKS_BULK}주, 한 번에 최대 {MAX_STAFF_LOOKUPS}곳). "
+                                 "조달실적 호출 수(150회)와는 따로 셉니다.")
         mode_label = st.radio("둘 다 입력했을 때", ["이 업체의 이 품목만 (AND)", "업체 또는 품목에 해당하는 전체 실적 (OR)"],
                               horizontal=True, help="하나만 입력하면 이 선택은 쓰지 않습니다.")
         submitted = st.form_submit_button("🔍 조회", type="primary")
@@ -445,7 +451,13 @@ def procurement_tab(key: str) -> None:
                     stale = not_final_count(rows)
                     if stale:
                         notes.append(f"{stale:,}건은 조회 기간 뒤에 변경이 있어, 금액이 현재 최종 금액과 다를 수 있습니다.")
+                    if with_staff and rows:
+                        staff, staff_note = lookup_staff(key, rows)
+                        rows = add_staff(rows, staff)
+                        if staff_note:
+                            notes.append(staff_note)
                     st.session_state["proc_rows"] = rows
+                    st.session_state["proc_run"] = st.session_state.get("proc_run", 0) + 1
                     st.session_state["proc_notes"] = notes
                     st.session_state["proc_cond"] = {
                         "업체사업자등록번호": bizno, "세부품명번호": item_no,
@@ -475,14 +487,61 @@ def procurement_tab(key: str) -> None:
 
     only_latest = st.toggle("조회 기간 안 최신 차수만 보기", value=True, key="proc_latest",
                             help="끄면 변경 이력(이전 차수)까지 모두 보여줍니다.")
-    shown = latest if only_latest else procurement_table(rows)
-    st.dataframe(shown, use_container_width=True, hide_index=True, column_config={
-        c: st.column_config.NumberColumn(format="localized") for c in ("단가(원)", "금액(원)", "증감금액(원)", "수량")})
+    items = latest if only_latest else procurement_table(rows)
+    summary = procurement_summary(items)
+    st.write(f"**{len(summary):,}건**  ·  행을 클릭하면 아래에 수요기관정보와 요청물품목록이 나옵니다.")
+    money = {c: st.column_config.NumberColumn(format="localized") for c in ("단가(원)", "금액(원)", "증감금액(원)", "수량", "물품 수")}
+    event = st.dataframe(summary, use_container_width=True, hide_index=True, on_select="rerun",
+                         selection_mode="single-row", key=f"proc_pick_{st.session_state.get('proc_run', 0)}_{only_latest}", column_config=money)
+    picked = event.selection.rows if event and event.selection else []
+    if picked:
+        procurement_detail(key, items, summary.iloc[picked[0]], money)
+
     cond = pd.DataFrame([{**st.session_state.get("proc_cond", {}),
                           "표시 기준": ("조회 기간 안 최신 차수만 (금액 합계 기준과 같음)" if only_latest
                                     else "전체 변경 이력 (이전 차수 포함, 행을 더하면 중복 집계됨)")}])
-    st.download_button("📥 엑셀 다운로드", to_excel({"조달실적": shown, "조회조건": cond}),
+    st.download_button("📥 엑셀 다운로드", to_excel({"조달실적(건별)": summary, "요청물품목록": items, "조회조건": cond}),
                        file_name="업체품목_조달실적.xlsx", type="primary")
+
+
+def procurement_detail(key: str, items: pd.DataFrame, row: pd.Series, money: dict) -> None:
+    """선택한 1건의 수요기관정보와 요청물품목록."""
+    st.markdown(f"#### 📄 {row['계약명']}")
+    st.caption(f"{row['계약납품요구번호']} · 변경차수 {row['변경차수']} · 계약납품요구일자 {row['계약납품요구일자']} · "
+               f"{row['업체명']} ({row['업체사업자등록번호']})")
+    st.markdown("##### 🏛️ 수요기관정보")
+    code = str(row.get("수요기관코드", ""))
+    staff = {"dept": row.get("담당부서", ""), "name": row.get("담당자", ""), "tel": row.get("담당자 전화", ""),
+             "fax": row.get("담당자 팩스", ""), "date": row.get("담당자 확인 계약일", "")}
+    if not any(staff[k] for k in ("dept", "name", "tel")):
+        staff = staff_store().get(code, staff) or staff
+    if code and code not in staff_store() and not staff.get("name"):
+        calls = STAFF_WEEKS_BULK * len(CONTRACT_OPERATIONS)
+        if st.button(f"이 기관 담당자 찾기 (계약정보 API 최대 {calls}회)", key=f"proc_staff_{code}"):
+            with st.spinner("최근 계약에서 담당자를 찾는 중…"):
+                found, note = lookup_staff(key, [{"dminsttCd": code}])
+            if note:
+                st.warning(note)
+            elif code in found:
+                # 목록·엑셀에도 반영 (같은 기관의 다른 건 포함)
+                st.session_state["proc_rows"] = fill_staff(st.session_state["proc_rows"], found)
+                st.rerun()
+    pairs = [("기관명", row["수요기관"]), ("수요기관구분", row.get("수요기관구분", "")),
+             ("담당부서명", staff.get("dept", "")), ("담당자성명", staff.get("name", "")),
+             ("담당자전화번호", staff.get("tel", "")), ("담당자 FAX", staff.get("fax", ""))]
+    with st.container(border=True):
+        for i in range(0, len(pairs), 2):
+            cols = st.columns(2)
+            for col, (label, value) in zip(cols, pairs[i:i + 2]):
+                col.markdown(f"**{label}**  \n{value or '-'}")
+    if code in staff_store() and not staff_store()[code]:
+        st.caption(f"최근 {STAFF_WEEKS_BULK}주 동안 이 기관이 직접 맺은 계약이 없어 담당자를 찾지 못했습니다. "
+                   "'수요기관 찾기' 탭에서 더 긴 기간으로 찾아볼 수 있습니다.")
+    else:
+        st.caption(STAFF_HELP + (f" (확인 계약일 {staff['date']})" if staff.get("date") else ""))
+    detail = procurement_items(items, row["계약납품요구번호"], row["변경차수"])
+    st.markdown(f"##### 📦 요청물품목록 ({len(detail):,}개)")
+    st.dataframe(detail, use_container_width=True, hide_index=True, column_config=money)
 
 
 def main() -> None:
