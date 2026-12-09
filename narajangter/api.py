@@ -529,7 +529,8 @@ def add_staff(rows: list[dict], staff: dict[str, dict]) -> list[dict]:
     for r in rows:
         s = staff.get(r.get("dminsttCd")) or {}
         out.append({**r, "_staffDept": s.get("dept", ""), "_staffNm": s.get("name", ""),
-                    "_staffTel": s.get("tel", ""), "_staffDate": s.get("date", "")})
+                    "_staffTel": s.get("tel", ""), "_staffFax": s.get("fax", ""),
+                    "_staffDate": s.get("date", "")})
     return out
 
 

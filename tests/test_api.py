@@ -398,6 +398,7 @@ def test_staff_summary_and_add_staff():
     assert [(x["name"], x["count"], x["date"]) for x in summary] == [("가", 2, "2026-12-05"), ("나", 1, "2026-11-30")]
     out = add_staff([{"dminsttCd": "1"}, {"dminsttCd": "2"}], {"1": rows[0], "2": {}})
     assert out[0]["_staffNm"] == "가" and out[0]["_staffDept"] == "A" and out[1]["_staffNm"] == ""
+    assert add_staff([{"dminsttCd": "1"}], {"1": {"fax": "055-1"}})[0]["_staffFax"] == "055-1"
 
 
 # ---- 업체·품목 조달실적 (특정품목조달내역) ----
