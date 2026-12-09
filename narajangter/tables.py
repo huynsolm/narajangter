@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import re
 
 import pandas as pd
 from openpyxl.styles import Alignment, Font, PatternFill
@@ -105,6 +106,8 @@ PROCUREMENT_COLUMNS = {
     "_staffTel": "담당자 전화",
     "_staffFax": "담당자 팩스",
     "_staffDate": "담당자 확인 계약일",
+    "_dminsttTelNo": "수요기관 대표전화",
+    "_dminsttFaxNo": "수요기관 대표팩스",
     "dminsttRgnNm": "수요기관지역",
     "dmndInsttDivNm": "수요기관구분",
     "corpNm": "업체명",
@@ -143,7 +146,7 @@ STAFF_COLUMNS = {
 }
 
 MONEY_COLUMNS = {"추정가격(원)", "배정예산(원)", "납품요구금액(원)", "단가(원)", "금액(원)", "증감금액(원)"}
-NUMBER_COLUMNS = {"납품요구수량", "계약 건수", "수량", "증감수량", "물품 수"}
+NUMBER_COLUMNS = {"납품요구수량", "계약 건수", "수량", "증감수량", "물품 수", "총 수량"}
 URL_COLUMNS = {"상세보기", "홈페이지", "계약 상세"}
 
 
@@ -255,7 +258,7 @@ def procurement_table(rows: list[dict]) -> pd.DataFrame:
 
 # 건별 요약표에서 보여줄 열 (같은 번호·차수 안에서는 값이 같은 열)
 _SUMMARY_FIRST = ["계약명", "조달구분", "계약구분", "계약납품구분", "수요기관", "담당부서", "담당자", "담당자 전화",
-                  "담당자 팩스", "담당자 확인 계약일", "수요기관지역", "수요기관구분", "업체명", "업체사업자등록번호", "최종변경차수",
+                  "담당자 팩스", "담당자 확인 계약일", "수요기관 대표전화", "수요기관 대표팩스", "수요기관지역", "수요기관구분", "업체명", "업체사업자등록번호", "최종변경차수",
                   "계약방법", "납품기한", "수요기관코드"]
 # 클릭했을 때 보여줄 요청물품목록 열
 ITEM_DETAIL_COLUMNS = ["물품순번", "품명", "세부품명", "세부품명번호", "물품식별번호", "물품규격명",
@@ -269,17 +272,17 @@ def procurement_summary(items: pd.DataFrame) -> pd.DataFrame:
     """
     keys = ["계약납품요구일자", "계약납품요구번호", "변경차수"]
     if items.empty:
-        return pd.DataFrame(columns=keys + ["대표품명", "물품 수", "금액(원)", "검색조건"] + _SUMMARY_FIRST)
+        return pd.DataFrame(columns=keys + ["대표품명", "물품 수", "총 수량", "금액(원)", "검색조건"] + _SUMMARY_FIRST)
     first = {c: (c, "first") for c in _SUMMARY_FIRST if c in items.columns}
     df = (items.groupby(keys, sort=False, dropna=False)
-          .agg(_품명=("품명", "first"), **{"물품 수": ("물품순번", "count"), "금액(원)": ("금액(원)", "sum")},
+          .agg(_품명=("품명", "first"), **{"물품 수": ("물품순번", "count"), "총 수량": ("수량", "sum"), "금액(원)": ("금액(원)", "sum")},
                검색조건=("검색조건", lambda s: "·".join(dict.fromkeys(x for v in s for x in str(v).split("·") if x))),
                **first)
           .reset_index())
     extra = df["물품 수"] - 1
     df.insert(4, "대표품명", df["_품명"].astype(str) + extra.map(lambda n: f" 외 {n}건" if n else ""))
     df = df.drop(columns="_품명")
-    cols = keys + ["계약명", "대표품명", "물품 수", "금액(원)", "검색조건"] + [c for c in _SUMMARY_FIRST if c != "계약명"]
+    cols = keys + ["계약명", "대표품명", "물품 수", "총 수량", "금액(원)", "검색조건"] + [c for c in _SUMMARY_FIRST if c != "계약명"]
     return df[[c for c in cols if c in df.columns]].reset_index(drop=True)
 
 
@@ -287,3 +290,11 @@ def procurement_items(items: pd.DataFrame, number: str, order: str) -> pd.DataFr
     """한 건(번호·차수)의 요청물품목록."""
     one = items[(items["계약납품요구번호"] == number) & (items["변경차수"] == order)]
     return one[[c for c in ITEM_DETAIL_COLUMNS if c in one.columns]].reset_index(drop=True)
+
+
+def md_text(value) -> str:
+    """API 값을 마크다운에 그대로 넣으면 '-' 한 줄이 큰 제목이 되는 등 모양이 깨진다 → 특수문자를 이스케이프."""
+    text = str(value or "").strip()
+    if not text:
+        return "—"
+    return re.sub(r"([\\`*_{}\[\]()#+\-.!|<>~])", r"\\\1", text)

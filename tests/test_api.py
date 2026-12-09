@@ -441,7 +441,7 @@ def test_procurement_bizno_only_uses_wildcard_and_28_day_windows():
     for _, p in s.calls:
         assert p["inqryPrdctDiv"] == "1" and p["prdctClsfcNoNm"] == "%" and p["bizRegNo"] == "1234567890"
         assert "dtilPrdctClsfcNo" not in p
-    assert [(p["inqryBgnDate"], p["inqryEndDate"]) for _, p in s.calls] == [("20261101", "20261128"),
+    assert sorted((p["inqryBgnDate"], p["inqryEndDate"]) for _, p in s.calls) == [("20261101", "20261128"),
                                                                            ("20261129", "20261207")]
 
 
@@ -496,7 +496,7 @@ def test_procurement_budget_counts_pages_of_later_windows():
     def handler(url, p):
         if p["inqryBgnDate"] == "20261101":
             return ok([prow("X", "00", "1")])
-        return ok([prow(f"{p['inqryBgnDate']}-{p['pageNo']}-{i}", "00", "1") for i in range(100)], total=10_000)
+        return ok([prow(f"{p['inqryBgnDate']}-{p['pageNo']}-{i}", "00", "1") for i in range(100)], total=4_000)
 
     s = FakeSession(handler)
     budget = CallBudget(10)
@@ -546,3 +546,247 @@ def test_institution_contacts_marks_fallbacks_skipped_by_limit():
     found = client.institution_contacts(rows, fallback_limit=1)
     assert found == {}
     assert client.skipped_contacts == {"B", "C"}
+
+
+def test_bizno_targets_and_fill_contacts():
+    from narajangter.api import bizno_targets, fill_contacts
+    rows = [{"dminsttCd": "A", "cntrctDlvrReqDate": "20261201", "cntrctDlvrDivNm": "계약"},
+            {"dminsttCd": "A", "cntrctDlvrReqDate": "2026-12-07", "cntrctDlvrDivNm": "납품요구"},
+            {"dminsttCd": "B", "cntrctDlvrReqDate": ""}, {"dminsttCd": "", "cntrctDlvrReqDate": "20261201"}]
+    assert bizno_targets(rows) == {"A": "20261207"}  # 납품요구 행의 날짜 우선, 날짜 없는 기관은 제외
+    out = fill_contacts([{"dminsttCd": "A"}, {"dminsttCd": "B", "_dminsttTelNo": "기존"}],
+                        {"A": {"telNo": "02-385-5600", "faxNo": "02-351-2209"}})
+    assert out[0]["_dminsttTelNo"] == "02-385-5600" and out[0]["_dminsttFaxNo"] == "02-351-2209"
+    assert out[1] == {"dminsttCd": "B", "_dminsttTelNo": "기존"}
+
+
+def test_institution_biznos_uses_one_delivery_call_per_institution():
+    data = {"Z1": [{"dminsttCd": "Z1", "dminsttBizno": "7618200362"}], "Z2": []}
+    s = FakeSession(lambda url, p: ok(data[p["dminsttCd"]]))
+    out = NaraClient("k", session=s).institution_biznos({"Z1": "20261207", "Z2": "20261201"})
+    assert sorted(out.items()) == [("Z1", "7618200362"), ("Z2", "")]
+    assert len(s.calls) == 2
+    assert all(p["inqryBgnDate"] == p["inqryEndDate"] and "getDlvrReqInfoList" in u for u, p in s.calls)
+
+
+def test_institution_biznos_failure_is_not_recorded_as_missing_and_respects_budget():
+    from narajangter.api import CallBudget
+
+    def handler(url, p):
+        if p["dminsttCd"] == "ERR":
+            return {"response": {"header": {"resultCode": "99", "resultMsg": "오류"}}}
+        return ok([{"dminsttCd": p["dminsttCd"], "dminsttBizno": "1" * 10}] if p["dminsttCd"] == "Z1" else [])
+
+    client = NaraClient("k", session=FakeSession(handler))
+    out = client.institution_biznos({"Z1": "20261207", "Z2": "20261207", "ERR": "20261207"})
+    assert out == {"Z1": "1111111111", "Z2": ""}  # Z2는 확정 '없음', ERR은 빠짐
+    assert client.failed_biznos == {"ERR"} and not client.budget_exhausted
+
+    budget = CallBudget(1)  # 조달실적과 같이 쓰는 예산이 1회만 남음
+    s = FakeSession(handler)
+    client = NaraClient("k", session=s, budget=budget)
+    out = client.institution_biznos({"Z1": "20261207", "Z2": "20261207"})
+    assert len(s.calls) == 1 and budget.used == 1 and len(out) == 1
+    assert client.budget_exhausted and len(client.failed_biznos) == 1
+
+
+# ---- 업체 기준 3년 조회: 구간 단위 규모 확인·이어 받기 ----
+def _paged_handler(totals: dict[str, int], calls_by_window: dict | None = None):
+    """구간 시작일 → 전체 건수. 페이지마다 고유한 물품 행을 돌려준다."""
+    def handler(url, p):
+        total = totals.get(p["inqryBgnDate"], 0)
+        page, size = int(p["pageNo"]), int(p["numOfRows"])
+        n = max(min(size, total - (page - 1) * size), 0)
+        items = [prow(f"{p['inqryBgnDate']}-{p['inqryEndDate']}-{page}-{i}", "00", "1") for i in range(n)]
+        return ok(items, total=total)
+    return handler
+
+
+def test_probe_then_continue_resumes_without_refetching_pages():
+    from narajangter.api import CallBudget, collect_rows, estimate_calls
+    s = FakeSession(_paged_handler({"20260101": 250, "20260129": 50}))
+    client = NaraClient("k", session=s, budget=CallBudget(100))
+    windows = client.procurement_windows(date(2026, 1, 1), date(2026, 2, 25), bizno="1234567890")
+    assert len(windows) == 2
+    client.run_windows(windows, full=False)  # 규모 확인: 구간마다 첫 페이지만
+    assert len(s.calls) == 2 and estimate_calls(windows) == 2  # Σ max(ceil(total/100) − 받은 페이지, 0) = 2 + 0
+    assert len(collect_rows(windows)) == 150  # 첫 페이지 데이터는 버리지 않는다
+    client.run_windows(windows, full=True)
+    assert len(s.calls) == 4 and estimate_calls(windows) == 0
+    assert [p["pageNo"] for _, p in s.calls[2:]] == [2, 3]  # 1페이지는 다시 부르지 않는다
+    assert len(collect_rows(windows)) == 300
+    client.run_windows(windows, full=True)  # 다 받은 뒤 다시 실행해도 호출 없음
+    assert len(s.calls) == 4
+
+
+def test_budget_stops_mid_window_and_next_run_continues_from_next_page():
+    from narajangter.api import CallBudget, collect_rows
+    s = FakeSession(_paged_handler({"20260101": 500}))
+    windows = NaraClient("k").procurement_windows(date(2026, 1, 1), date(2026, 1, 28), bizno="1234567890")
+    first = NaraClient("k", session=s, budget=CallBudget(2))
+    first.run_windows(windows, full=True)
+    assert first.budget_exhausted and len(collect_rows(windows)) == 200 and not windows[0].done
+    second = NaraClient("k", session=s, budget=CallBudget(10))
+    second.run_windows(windows, full=True)
+    assert [p["pageNo"] for _, p in s.calls] == [1, 2, 3, 4, 5]
+    assert windows[0].done and len(collect_rows(windows)) == 500
+
+
+def test_big_window_is_split_without_double_counting():
+    from narajangter.api import collect_rows, estimate_calls, leaf_windows
+    # 28일 구간이 5,001건 → 14일 2개로 나눔. 첫 14일도 5,001건 → 7일 2개로 더 나눔
+    totals_by_range = {("20260101", "20260128"): 5_001, ("20260101", "20260114"): 5_001,
+                       ("20260115", "20260128"): 300, ("20260101", "20260107"): 100, ("20260108", "20260114"): 200}
+
+    def handler(url, p):
+        total = totals_by_range[(p["inqryBgnDate"], p["inqryEndDate"])]
+        page = int(p["pageNo"])
+        n = max(min(100, total - (page - 1) * 100), 0)
+        return ok([prow(f"{p['inqryBgnDate']}-{p['inqryEndDate']}-{page}-{i}", "00", "1") for i in range(n)], total=total)
+
+    s = FakeSession(handler)
+    client = NaraClient("k", session=s)
+    windows = client.procurement_windows(date(2026, 1, 1), date(2026, 1, 28), bizno="1234567890")
+    client.run_windows(windows, full=False)
+    leaves = leaf_windows(windows)
+    assert [(w.start.day, w.end.day) for w in sorted(leaves, key=lambda w: w.start)] == [(1, 7), (8, 14), (15, 28)]
+    assert estimate_calls(windows) == 0 + 1 + 2  # 7일(100건)은 끝, 8~14일 200건 1쪽 더, 15~28일 300건 2쪽 더
+    client.run_windows(windows, full=True)
+    rows = collect_rows(windows)
+    assert len(rows) == 600 and not any(r["cntrctDlvrReqNo"].startswith("20260101-20260128") for r in rows)
+    assert not any(r["cntrctDlvrReqNo"].startswith("20260101-20260114") for r in rows)  # 부모 첫 페이지는 버림
+
+
+def test_seven_day_window_over_page_cap_is_truncated_not_split(monkeypatch):
+    from narajangter.api import leaf_windows
+    monkeypatch.setattr("narajangter.api.MAX_PAGES", 2)
+    s = FakeSession(_paged_handler({"20260101": 900}))
+    client = NaraClient("k", session=s)
+    windows = client.procurement_windows(date(2026, 1, 1), date(2026, 1, 7), bizno="1234567890")
+    client.run_windows(windows, full=True)
+    assert len(s.calls) == 2 and client.truncated and leaf_windows(windows)[0].truncated
+
+
+def test_stop_callback_halts_before_next_page():
+    s = FakeSession(_paged_handler({"20260101": 500}))
+    client = NaraClient("k", session=s)
+    windows = client.procurement_windows(date(2026, 1, 1), date(2026, 1, 28), bizno="1234567890")
+    client.run_windows(windows, full=True, stop=lambda: len(windows[0].rows) >= 200)
+    assert len(s.calls) == 2 and not windows[0].done
+
+
+def test_daily_counter_is_checked_on_every_call_and_rolls_over(monkeypatch):
+    from narajangter import api
+    from narajangter.api import CallBudget, DailyCounter
+    day = [date(2026, 12, 9)]
+    monkeypatch.setattr(api, "_today_kst", lambda: day[0])
+    daily = DailyCounter(3)
+    s = FakeSession(_paged_handler({"20260101": 1_000}))
+    client = NaraClient("k", session=s, budget=CallBudget(150, parent=daily))
+    windows = client.procurement_windows(date(2026, 1, 1), date(2026, 1, 28), bizno="1234567890")
+    client.run_windows(windows, full=True)  # 실행 중에도 호출마다 하루 한도를 검사
+    assert len(s.calls) == 3 and daily.used == 3 and client.budget_exhausted
+    assert "오늘 하루" in client.budget.exhausted_by and client.budget.remaining == 0
+    day[0] = date(2026, 12, 10)  # 날짜가 바뀌면 0부터
+    assert daily.remaining == 3 and daily.take() and daily.used == 1
+
+
+def test_key_id_is_same_for_encoding_and_decoding_key_and_hides_key():
+    from narajangter.api import key_id
+    decoded = "abc+def/ghi=="
+    encoded = "abc%2Bdef%2Fghi%3D%3D"
+    assert key_id(decoded) == key_id(encoded) == key_id(f"  {decoded} ")
+    assert key_id(decoded) != key_id("other") and decoded not in key_id(decoded) and len(key_id(decoded)) == 16
+
+
+def test_row_quota_is_never_exceeded_in_parallel():
+    from narajangter.api import RowQuota, leaf_windows
+    totals = {}
+    windows = NaraClient("k").procurement_windows(date(2024, 1, 1), date(2026, 12, 8), bizno="1234567890")
+    for w in windows:
+        totals[f"{w.start:%Y%m%d}"] = 1_000
+    s = FakeSession(_paged_handler(totals))
+    quota = RowQuota(2_550)
+    client = NaraClient("k", session=s)
+    client.run_windows(windows, full=True, quota=quota)
+    stored = sum(len(w.rows) for w in leaf_windows(windows))
+    assert stored <= 2_550 and quota.hit and quota.used == stored
+
+
+def test_row_quota_drops_page_bigger_than_reserved_and_resumes_from_it():
+    from narajangter.api import RowQuota
+    s = FakeSession(_paged_handler({"20260101": 300}))
+    windows = NaraClient("k").procurement_windows(date(2026, 1, 1), date(2026, 1, 28), bizno="1234567890")
+    client = NaraClient("k", session=s)
+    client.run_windows(windows, full=True, quota=RowQuota(150))
+    assert len(windows[0].rows) == 100 and windows[0].next_page == 2  # 2쪽은 예약(100)이 안 돼 받지 않음
+    client.run_windows(windows, full=True, quota=RowQuota(1_000, used=100))
+    assert len(windows[0].rows) == 300 and windows[0].done
+
+
+def test_snapshots_are_independent_so_other_queries_cannot_grow_this_one():
+    from narajangter.api import RowQuota
+    s = FakeSession(_paged_handler({"20260101": 300}))
+    stored = NaraClient("k").procurement_windows(date(2026, 1, 1), date(2026, 1, 28), bizno="1234567890")
+    a = [w.snapshot() for w in stored]  # 조회 A
+    NaraClient("k", session=s).run_windows(a, full=True, quota=RowQuota(200))
+    assert a[0].row_count() == 200
+    b = [w.snapshot() for w in a]  # 조회 B가 A의 저장본을 이어 받음
+    NaraClient("k", session=s).run_windows(b, full=True, quota=RowQuota(1_000, used=200))
+    assert b[0].row_count() == 300 and b[0].done
+    assert a[0].row_count() == 200 and not a[0].done  # A는 그대로 (상한 유지)
+    assert b[0].rows is not a[0].rows and b[0].lock is not a[0].lock
+
+
+def test_fit_rows_keeps_recent_windows_and_empties_overflow():
+    from narajangter.api import fit_rows
+    s = FakeSession(_paged_handler({"20260101": 300, "20260129": 300, "20260226": 300}))
+    ws = NaraClient("k").procurement_windows(date(2026, 1, 1), date(2026, 3, 25), bizno="1234567890")
+    NaraClient("k", session=s).run_windows(ws, full=True)  # 서로 다른 조회가 저장한 구간들을 합친 상황
+    fitted = fit_rows(ws, 650)
+    assert [w.row_count() for w in fitted] == [0, 300, 300]  # 가장 오래된 구간은 비워 처음부터
+    assert sum(w.row_count() for w in fitted) <= 650 and fitted[0].total is None and fitted[0].next_page == 1
+    assert fitted[1] is ws[1]
+
+
+def test_merge_by_key_and_snapshot_do_not_change_stored_rows():
+    from narajangter.api import SPECIFIC_KEYS, Window, merge_by_key
+    stored = [{**prow("A", "00", "1"), "_검색조건": "업체"}]
+    other = [{**prow("A", "00", "1"), "_검색조건": "품목"}]
+    merged = merge_by_key(stored + other, SPECIFIC_KEYS)
+    assert merged[0]["_검색조건"] == "업체·품목" and stored[0]["_검색조건"] == "업체"  # 입력 행은 그대로
+    w = Window("업체", {}, date(2026, 1, 1), date(2026, 1, 28), rows=stored)
+    snap = w.snapshot()
+    snap.rows[0]["_검색조건"] = "바뀜"
+    assert w.rows[0]["_검색조건"] == "업체"  # 행 딕셔너리도 복사
+
+
+def test_store_replacement_prefers_newer_generation_then_more_progress():
+    from narajangter.api import Window
+
+    def win(gen, rows, done):
+        return Window("업체", {}, date(2026, 1, 1), date(2026, 1, 28), total=200, generation=gen,
+                      rows=[{"i": i} for i in range(rows)], done=done)
+
+    old_full, refreshed_partial = win(1, 200, True), win(2, 100, False)
+    assert refreshed_partial.newer_than(old_full)  # 새로 받은 최신 100행이 옛 200행을 이긴다
+    assert not old_full.newer_than(refreshed_partial)  # 옛 200행이 최신 결과를 덮어쓰지 못한다
+    same_done, same_partial = win(3, 200, True), win(3, 100, False)
+    assert not same_partial.newer_than(same_done)  # 같은 세대: 부분 결과가 완료본을 덮어쓰지 못한다
+    assert same_done.newer_than(same_partial)
+    assert not win(0, 0, False).newer_than(old_full)  # 아직 받지 않은 구간은 저장본을 지우지 않는다
+
+
+def test_generation_is_set_on_first_page_and_kept_by_continue():
+    s = FakeSession(_paged_handler({"20260101": 300}))
+    ws = NaraClient("k").procurement_windows(date(2026, 1, 1), date(2026, 1, 28), bizno="1234567890")
+    client = NaraClient("k", session=s)
+    client.run_windows(ws, full=False)
+    gen = ws[0].generation
+    assert gen > 0
+    snap = ws[0].snapshot()
+    client.run_windows([snap], full=True)  # 이어 받기: 같은 세대, 더 많이 받음
+    assert snap.generation == gen and snap.newer_than(ws[0])
+    fresh = ws[0].fresh()
+    client.run_windows([fresh], full=False)  # 새로 받기: 더 새 세대
+    assert fresh.generation > gen and fresh.newer_than(snap)
