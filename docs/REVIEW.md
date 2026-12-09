@@ -71,6 +71,7 @@
 - 중앙조달은 계약기관이 조달청이라 수요기관 담당자를 알 수 없음. 납품요구번호는 계약정보 `reqNo`와 연결 안 됨(실측)
 - 전화번호가 `***`로 가려진 건이 있음(실측) → 빈칸 처리(`_phone`), 공사는 계약명이 `cnstwkNm`(실측)
 - 수요기관 정보 API(`getDminsttInfo02`)에는 담당부서·담당자 항목이 없음(명세: 담당자팩스번호만)
+- 실측(2026-12, 광도유치원 9071083 / 납품요구 R26TB02474460): 사이트 납품요구 화면 '수요기관정보'의 담당부서·담당자(납품요구를 넣은 사람)는 납품요구 목록(`getDlvrReqInfoList`), 납품요구 상세(`ShoppingMallPrdctInfoService/getDlvrReqDtlInfoList`, `inqryDiv=2`+`dlvrReqNo`), 사용자정보(`getDminsttInfo02`) 어디에도 없음. 계약정보도 계약기관(26주)·수요기관(`insttDivCd=2`) 모두 0건 → 쇼핑몰로만 사는 기관은 담당자를 가져올 수 없음. 화면 안내 문구로 사이트 확인을 안내(`procurement_detail`). 기관담당자명이 있는 자료는 파일데이터(15131015, 대금종결집계, 1회성)뿐이라 사용 안 함
 
 **연락처 연결** (`institution_contacts`)
 - `bizno=dminsttBizno`로 1곳 1회 → `dminsttCd`가 정확히 같은 것만 사용(추측 연결 금지)
