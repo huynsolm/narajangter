@@ -1,7 +1,8 @@
 # 검수 요청: 업체·품목 조달실적 — 건별 요약 + 수요기관정보 + 요청물품목록
 
-- 대상 커밋: `833c927` (브랜치 `claude/peaceful-dirac-b4kj8i`, `main` 대비 1커밋)
-- 확인 방법: `git diff main...claude/peaceful-dirac-b4kj8i`
+- PR: https://github.com/huynsolm/narajangter/pull/2 (`claude/peaceful-dirac-b4kj8i` → `main`)
+- 전체 변경: `git diff main...claude/peaceful-dirac-b4kj8i`
+- **2차 검수 대상(1차 지적 반영분만)**: `git diff edfa2db..e330caa`. 4-1절 참고
 - 상태: 단위 테스트 53개 통과(검수 1차 반영 후). 화면은 **가짜 데이터**로만 확인했다(Playwright). 실제 키로는 아직 확인하지 않았다.
 
 ## 1. 사용자 요청
@@ -50,6 +51,15 @@
 | 개별 담당자 조회 결과가 표·엑셀에 반영되지 않음 | `api.fill_staff` 추가. 찾은 기관의 행에만 붙이고 `st.rerun()`. 테스트 `test_fill_staff_only_touches_found_institutions` 추가 |
 
 화면 확인(가짜 데이터, Playwright): 담당자 찾기를 끄고 조회 → 행 클릭 → 버튼을 누르면 카드에 담당자와 확인 계약일이 나온다. 선택한 행도 유지된다. 엑셀 `조달실적(건별)` 시트에서 같은 기관 2건 모두 담당자·팩스·확인 계약일이 채워진 것을 확인했다.
+
+### 2차 검수에서 봐 줬으면 하는 곳
+
+1. `app.py: procurement_detail`. 버튼을 누르면 `fill_staff`로 `proc_rows`를 바꾸고 `st.rerun()`을 호출한다.
+   - 선택 행 유지: 표 key(`proc_pick_{proc_run}_{토글}`)는 그대로이고 데이터만 바뀐다. Playwright에서는 선택이 유지됐다. Streamlit 버전에 따라 선택이 풀리는지 확인해 달라.
+   - 실패 경로: `lookup_staff`가 실패하면 안내(note)만 보이고 rerun하지 않는다. 경고가 사라지지 않게 하려는 것이다.
+   - 못 찾은 경로: 기관을 못 찾으면(`{}`) 저장소에 빈 값이 저장되고 rerun된다. 그러면 "찾지 못했습니다" 안내가 나오고 버튼은 다시 나오지 않는다.
+2. `api.py: fill_staff`. `staff`에 있는 기관 행에만 `add_staff`를 적용한다. 다른 기관 행은 같은 객체를 그대로 둔다.
+3. `tables.py: _SUMMARY_FIRST`. `담당자 확인 계약일`을 `담당자 팩스` 뒤에 넣었다. 요약표·엑셀의 열 순서가 바뀐다.
 
 ## 5. 바뀐 파일
 
