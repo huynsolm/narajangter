@@ -199,6 +199,20 @@ class Window:
     def key(self) -> tuple:
         return (self.label, tuple(sorted(self.params.items())), self.start, self.end)
 
+    def snapshot(self) -> "Window":
+        """진행 상태를 복사한 새 구간 (행 목록·자식도 복사, 잠금은 새로). 조회끼리 객체를 공유하지 않기 위해 쓴다."""
+        with self.lock:
+            return Window(self.label, dict(self.params), self.start, self.end, self.total, self.next_page,
+                          list(self.rows), self.done, self.truncated,
+                          None if self.children is None else [c.snapshot() for c in self.children], self.fetched_at)
+
+    def fresh(self) -> "Window":
+        """받은 것 없이 처음부터 받는 같은 구간."""
+        return Window(self.label, dict(self.params), self.start, self.end)
+
+    def row_count(self) -> int:
+        return sum(len(w.rows) for w in leaf_windows([self]))
+
     def remaining_calls(self) -> int:
         """이 구간을 끝내는 데 더 필요한 호출 수(재시도·재분할 제외 추정)."""
         if self.done or self.children is not None:
@@ -215,6 +229,20 @@ def leaf_windows(windows: list[Window]) -> list[Window]:
     for w in windows:
         out.extend(leaf_windows(w.children) if w.children is not None else [w])
     return out
+
+
+def fit_rows(windows: list[Window], limit: int) -> list[Window]:
+    """여러 저장본을 이어 붙인 결과가 행 상한을 넘지 않게 한다: 최근 구간부터 담고, 넘치는 구간은 비운다
+    (처음부터 다시 받음). 한 조회가 저장하는 행이 limit을 넘지 않도록 보장한다."""
+    out: dict[int, Window] = {}
+    used = 0
+    for i, w in sorted(enumerate(windows), key=lambda t: t[1].start, reverse=True):
+        n = w.row_count()
+        if used + n <= limit:
+            out[i], used = w, used + n
+        else:
+            out[i] = w.fresh()
+    return [out[i] for i in range(len(windows))]
 
 
 def estimate_calls(windows: list[Window]) -> int:

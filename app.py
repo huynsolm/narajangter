@@ -13,7 +13,7 @@ from datetime import date, timedelta
 import pandas as pd
 import streamlit as st
 
-from narajangter.api import (BID_OPERATIONS, DailyCounter, RowQuota, key_id, Window, collect_rows, estimate_calls, leaf_windows, CONTRACT_OPERATIONS, MAX_BID_DAYS, MAX_DELIVERY_DAYS, MAX_PAGES,
+from narajangter.api import (BID_OPERATIONS, DailyCounter, RowQuota, fit_rows, key_id, Window, collect_rows, estimate_calls, leaf_windows, CONTRACT_OPERATIONS, MAX_BID_DAYS, MAX_DELIVERY_DAYS, MAX_PAGES,
                              PAGE_SIZE, ApiError, CallBudget, NaraClient, add_contacts, add_staff,
                              bizno_targets, clean_number, fill_contacts, fill_staff, latest_order_rows, normalize_period, not_final_count, select_by_name,
                              split_periods,
@@ -244,20 +244,26 @@ def window_ttl(w: Window) -> int:
 
 
 def attach_stored(key: str, windows: list[Window], refresh: bool) -> list[Window]:
-    """저장해 둔 구간이 있으면 그것을 쓰고(이어 받기), 없거나 오래됐으면 새 구간을 저장한다."""
+    """저장해 둔 구간이 있으면 그 **복사본**으로 이어 받는다 (조회끼리 같은 객체를 쓰지 않아, 다른 조회가
+    받은 행이 이 조회의 행 상한을 넘기지 않는다). 복사본을 합쳐 상한을 넘으면 오래된 구간은 비운다."""
     store, kid, now = window_store(), key_id(key), time.time()
-    for k in [k for k, w in store.items() if w.fetched_at and now - w.fetched_at > window_ttl(w)]:
+    for k in [k for k, w in list(store.items()) if w.fetched_at and now - w.fetched_at > window_ttl(w)]:
         store.pop(k, None)  # 오래된 구간 정리
     out = []
     for w in windows:
+        old = None if refresh else store.get((kid, *w.key()))
+        out.append(old.snapshot() if old is not None else w)
+    return fit_rows(out, MAX_PROCUREMENT_ROWS)
+
+
+def save_stored(key: str, windows: list[Window]) -> None:
+    """이번 조회가 받은 구간을 저장소에 복사해 둔다 (저장소 쪽이 더 많이 받았으면 그대로 둔다)."""
+    store, kid = window_store(), key_id(key)
+    for w in windows:
         k = (kid, *w.key())
         old = store.get(k)
-        if old is not None and not refresh:
-            out.append(old)
-        else:
-            store[k] = w
-            out.append(w)
-    return out
+        if old is None or w.row_count() >= old.row_count() or w.fetched_at > old.fetched_at:
+            store[k] = w.snapshot()
 
 
 def contacts_table(bids: pd.DataFrame) -> pd.DataFrame:
@@ -630,6 +636,7 @@ def run_procurement(key: str, first: bool) -> None:
         else:
             client.run_windows(windows, full=True, quota=quota)
         rows = collect_rows(windows)
+        save_stored(key, windows)
 
         leaves = leaf_windows(windows)
         remaining, capped = estimate_calls(windows), quota.hit

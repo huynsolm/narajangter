@@ -722,3 +722,28 @@ def test_row_quota_drops_page_bigger_than_reserved_and_resumes_from_it():
     assert len(windows[0].rows) == 100 and windows[0].next_page == 2  # 2쪽은 예약(100)이 안 돼 받지 않음
     client.run_windows(windows, full=True, quota=RowQuota(1_000, used=100))
     assert len(windows[0].rows) == 300 and windows[0].done
+
+
+def test_snapshots_are_independent_so_other_queries_cannot_grow_this_one():
+    from narajangter.api import RowQuota
+    s = FakeSession(_paged_handler({"20260101": 300}))
+    stored = NaraClient("k").procurement_windows(date(2026, 1, 1), date(2026, 1, 28), bizno="1234567890")
+    a = [w.snapshot() for w in stored]  # 조회 A
+    NaraClient("k", session=s).run_windows(a, full=True, quota=RowQuota(200))
+    assert a[0].row_count() == 200
+    b = [w.snapshot() for w in a]  # 조회 B가 A의 저장본을 이어 받음
+    NaraClient("k", session=s).run_windows(b, full=True, quota=RowQuota(1_000, used=200))
+    assert b[0].row_count() == 300 and b[0].done
+    assert a[0].row_count() == 200 and not a[0].done  # A는 그대로 (상한 유지)
+    assert b[0].rows is not a[0].rows and b[0].lock is not a[0].lock
+
+
+def test_fit_rows_keeps_recent_windows_and_empties_overflow():
+    from narajangter.api import fit_rows
+    s = FakeSession(_paged_handler({"20260101": 300, "20260129": 300, "20260226": 300}))
+    ws = NaraClient("k").procurement_windows(date(2026, 1, 1), date(2026, 3, 25), bizno="1234567890")
+    NaraClient("k", session=s).run_windows(ws, full=True)  # 서로 다른 조회가 저장한 구간들을 합친 상황
+    fitted = fit_rows(ws, 650)
+    assert [w.row_count() for w in fitted] == [0, 300, 300]  # 가장 오래된 구간은 비워 처음부터
+    assert sum(w.row_count() for w in fitted) <= 650 and fitted[0].total is None and fitted[0].next_page == 1
+    assert fitted[1] is ws[1]
